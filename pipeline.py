@@ -762,6 +762,8 @@ def save_checkpoint(
     tmp_path = f"{checkpoint_path}.tmp"
     with open(tmp_path, "wb") as fh:
         pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp_path, checkpoint_path)
 
 
@@ -1013,6 +1015,17 @@ def run_late_update(
         cell_results[cid] = _recompute_cell_from_slots(
             cell_slots[cid], prev_duplicates_dropped=prev_dups
         )
+
+    save_checkpoint(
+        checkpoint_path=checkpoint_path,
+        cells=cells,
+        maint_windows=maint_windows,
+        vendor_max_prb=vendor_max_prb,
+        baseline_answers=baseline_answers,
+        cell_slots=cell_slots,
+        cell_results=cell_results,
+        base_diag=base_diag,
+    )
 
     late_diag = {
         "late_file": late_path,

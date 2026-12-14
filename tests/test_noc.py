@@ -259,6 +259,68 @@ class TestRulesAndPipeline(unittest.TestCase):
                 saved = json.load(fh)
             self.assertEqual(saved["handover_ref"], "NOC-8062")
 
+    def test_sequential_late_updates_persist_to_checkpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            cells = {
+                "S1-1": {
+                    "cell_id": "S1-1",
+                    "site_id": "S1",
+                    "cluster": "CL1",
+                    "vendor": "ALPHA",
+                    "band_mhz": 700,
+                    "status": "active",
+                    "decommissioned_at": None,
+                    "decomm_ts": None,
+                    "decomm_slot": None,
+                }
+            }
+            cell_slots = {"S1-1": {0: (10, 1000, 10.0, 1, 0, 1, 300)}}
+            cell_results = {"S1-1": _recompute_cell_from_slots(cell_slots["S1-1"])}
+            ckpt_path = os.path.join(td, "checkpoint.pkl")
+            with open(ckpt_path, "wb") as fh:
+                pickle.dump(
+                    {
+                        "version": 1,
+                        "cells": cells,
+                        "maintenance_windows": [],
+                        "vendor_max_prb": {"ALPHA": 10.0},
+                        "baseline_answers": {
+                            "handover_ref": "NOC-8062",
+                            "A1": 1,
+                            "A2": 0.0,
+                            "A3": 0,
+                            "A4": 10.0,
+                            "A5": "",
+                        },
+                        "cell_slots": cell_slots,
+                        "cell_results": cell_results,
+                        "base_diag": {"mode": "initial_stream"},
+                    },
+                    fh,
+                )
+
+            late1 = os.path.join(td, "late1.csv")
+            with open(late1, "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+                fh.write("20,2026-12-07T00:05:00Z,S1-1,2000,10.0,1,0,1,0\n")
+                fh.write("21,2026-12-07T00:10:00Z,S1-1,2000,10.0,1,0,1,0\n")
+
+            late2 = os.path.join(td, "late2.csv")
+            with open(late2, "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+                # 3rd consecutive down slot builds on late1's slots 1 & 2!
+                fh.write("22,2026-12-07T00:15:00Z,S1-1,5000,10.0,1,0,1,0\n")
+                # Older seq=15 on slot 1 must NOT overwrite late1's seq=20!
+                fh.write("15,2026-12-07T00:05:00Z,S1-1,9999,10.0,1,0,1,300\n")
+
+            ans_path = os.path.join(td, "answers.json")
+            st1 = run_late_update(late1, checkpoint_path=ckpt_path, answers_path=ans_path)
+            self.assertEqual(st1["answers"]["A7"], 0)
+            st2 = run_late_update(late2, checkpoint_path=ckpt_path, answers_path=ans_path)
+            self.assertEqual(st2["answers"]["A7"], 1)
+            self.assertEqual(st2["diagnostics"]["late_update"]["skipped_older_seq"], 1)
+            self.assertEqual(st2["answers"]["A1"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
