@@ -3,3 +3,5 @@ given_data/
 __pycache__/
 *.py[cod]
 *.log
+node_modules/
+
