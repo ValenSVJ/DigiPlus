@@ -133,6 +133,7 @@ export default function App() {
   }
 
   const attentionItems = overview?.needs_attention || [];
+  const possibleItems = overview?.possible_sleeping_suspects || [];
   const sleepingSuspects = useMemo(
     () => attentionItems.filter((x) => x.kind === "sleeping"),
     [attentionItems]
@@ -247,6 +248,7 @@ export default function App() {
             {activeTab === "attention" && (
               <AttentionTab
                 items={attentionItems}
+                possibleItems={possibleItems}
                 filter={attentionFilter}
                 onChangeFilter={setAttentionFilter}
                 searchQuery={searchQuery}

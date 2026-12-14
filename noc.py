@@ -83,6 +83,7 @@ class ConsoleServer(ThreadingHTTPServer):
                 "decommissioned_cells": diag["decommissioned_cells"],
             },
             "needs_attention": build_needs_attention(state),
+            "possible_sleeping_suspects": state.get("possible_sleeping_suspects", []),
             "maintenance_windows": state["maintenance_windows"],
             "diagnostics": diag,
         }
@@ -175,11 +176,14 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/suspects":
+            possible = state.get("possible_sleeping_suspects", [])
             self._send_json(
                 {
                     "handover_ref": HANDOVER_REF,
                     "count": len(state["sleeping_suspects"]),
                     "sleeping_suspects": state["sleeping_suspects"],
+                    "possible_count": len(possible),
+                    "possible_sleeping_suspects": possible,
                 }
             )
             return
@@ -274,6 +278,11 @@ def main() -> None:
         default=os.path.join(BASE_DIR, DEFAULT_CHECKPOINT_PATH),
         help="Path to SQLite checkpoint file (default checkpoint.db)",
     )
+    parser.add_argument(
+        "--include-possible-sleeping",
+        action="store_true",
+        help="Also detect sharp non-zero Day 2 drops as 'possible' (off by default)",
+    )
     args = parser.parse_args()
 
     data_dir = os.path.join(BASE_DIR, "given_data")
@@ -284,12 +293,14 @@ def main() -> None:
             late_path=args.late,
             checkpoint_path=args.checkpoint,
             answers_path=answers_path,
+            include_possible_sleeping=args.include_possible_sleeping,
         )
     else:
         state = run_pipeline(
             data_dir=data_dir,
             answers_path=answers_path,
             checkpoint_path=args.checkpoint,
+            include_possible_sleeping=args.include_possible_sleeping,
         )
     print_diagnostics(state)
 

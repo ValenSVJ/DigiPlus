@@ -22,6 +22,7 @@ from rules import (
     SLOT_SECONDS,
     TOTAL_SLOTS,
     SlotReading,
+    detect_cell_possible_sleeping_runs,
     detect_cell_sleeping_runs,
     is_after_decommission,
     rule_r1_deduplicate,
@@ -578,6 +579,7 @@ def _assemble_console_state_from_db(
     base_diag: dict,
     baseline_answers: Optional[dict] = None,
     late_diag: Optional[dict] = None,
+    include_possible_sleeping: bool = False,
 ) -> dict:
     """Compute aggregates, incidents (R5/R6), sleeping cells, and timeline from SQLite."""
     maint_by_site: Dict[str, List[dict]] = defaultdict(list)
@@ -628,6 +630,7 @@ def _assemble_console_state_from_db(
 
     # Stream readings one cell at a time from SQLite for sleeping detection & timeline states
     raw_sleeping_runs: List[dict] = []
+    raw_possible_runs: List[dict] = []
     avail_arrays_by_cell: Dict[str, List[Optional[int]]] = {}
     for cid, slot_traffic, slot_avail, slot_rrc in iter_cell_slot_arrays(conn):
         meta = cells[cid]
@@ -646,6 +649,21 @@ def _assemble_console_state_from_db(
                     **hit,
                 }
             )
+        if include_possible_sleeping:
+            poss_hits = detect_cell_possible_sleeping_runs(
+                slot_traffic, slot_avail, slot_rrc, meta["decomm_slot"]
+            )
+            for hit in poss_hits:
+                raw_possible_runs.append(
+                    {
+                        "cell_id": cid,
+                        "site_id": meta["site_id"],
+                        "cluster": meta["cluster"],
+                        "vendor": meta["vendor"],
+                        "band_mhz": meta["band_mhz"],
+                        **hit,
+                    }
+                )
 
     # R5 & R6: Merge site incidents and classify planned vs unplanned
     merged_site_incidents = rule_r5_merge_site_incidents(all_cell_runs)
@@ -771,6 +789,47 @@ def _assemble_console_state_from_db(
     sleeping_cell_ids = sorted({s["cell_id"] for s in sleeping_suspects})
     sleeping_csv = ",".join(sleeping_cell_ids)
 
+    possible_sleeping_suspects: List[dict] = []
+    for hit in sorted(raw_possible_runs, key=lambda x: (-x["duration_slots"], x["cell_id"])):
+        cid = hit["cell_id"]
+        if cid in sleep_windows_by_cell:
+            continue
+        start_slot = hit["start_slot"]
+        end_slot = hit["end_slot"]
+        duration_slots = hit["duration_slots"]
+        d1_med_mb = round(hit["day1_median_bytes"] / 1_000_000, 1)
+        d2_mean_mb = round(hit["day2_mean_bytes"] / 1_000_000, 2)
+        drop_pct = round((1.0 - hit["drop_ratio"]) * 100, 1)
+        possible_sleeping_suspects.append(
+            {
+                "id": f"PSLP-{cid}-{start_slot}",
+                "kind": "possible_sleeping",
+                "cell_id": cid,
+                "cells": [cid],
+                "site_id": hit["site_id"],
+                "cluster": hit["cluster"],
+                "vendor": hit["vendor"],
+                "band_mhz": hit["band_mhz"],
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+                "start_utc": slot_to_utc_str(start_slot),
+                "end_utc": slot_to_utc_str(end_slot + 1),
+                "start_ist": slot_to_ist_str(start_slot),
+                "end_ist": slot_to_ist_str(end_slot + 1),
+                "duration_slots": duration_slots,
+                "duration_min": duration_slots * 5,
+                "day1_median_mb": d1_med_mb,
+                "day2_mean_mb": d2_mean_mb,
+                "day2_rrc_max": hit["day2_rrc_max"],
+                "drop_pct": drop_pct,
+                "severity_score": 15000 + duration_slots * 25 + int(drop_pct),
+                "reason": (
+                    f"Possible sharp drop (-{drop_pct:.1f}%): {d2_mean_mb:.2f} MB/slot "
+                    f"vs {d1_med_mb:.1f} MB/slot Day 1 baseline"
+                ),
+            }
+        )
+
     if baseline_answers is None:
         answers = {
             "handover_ref": HANDOVER_REF,
@@ -883,6 +942,8 @@ def _assemble_console_state_from_db(
         "post_total_traffic_gb": post_total_gb,
         "post_mean_prb_pct": post_mean_prb,
         "sleeping_cells_count": len(sleeping_cell_ids),
+        "possible_sleeping_count": len(possible_sleeping_suspects),
+        "include_possible_sleeping": include_possible_sleeping,
         "decommissioned_cells": sum(1 for c in cells.values() if c["decomm_slot"] is not None),
         "vendor_prb": vendor_diag,
         "storage": "sqlite",
@@ -898,6 +959,7 @@ def _assemble_console_state_from_db(
         "maintenance_windows": enriched_windows,
         "incidents": incidents,
         "sleeping_suspects": sleeping_suspects,
+        "possible_sleeping_suspects": possible_sleeping_suspects,
         "timeline": timeline_rows,
         "cell_series": LazyCellSeriesMap(checkpoint_path, cells, vendor_scales),
     }
@@ -908,6 +970,7 @@ def run_pipeline(
     answers_path: str = "answers.json",
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
     worker_fn=_worker_main,
+    include_possible_sleeping: bool = False,
 ) -> dict:
     """Execute initial streaming pipeline, write SQLite checkpoint, write answers.json."""
     t0 = time.perf_counter()
@@ -1066,6 +1129,7 @@ def run_pipeline(
             min_down_slots=2,
             elapsed_sec=time.perf_counter() - t0,
             base_diag=base_diag,
+            include_possible_sleeping=include_possible_sleeping,
         )
         write_meta(conn, "vendor_max_prb", global_vendor_max_prb)
         write_meta(conn, "baseline_answers", state["answers"])
@@ -1086,6 +1150,7 @@ def run_late_update(
     late_path: str,
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
     answers_path: str = "answers.json",
+    include_possible_sleeping: bool = False,
 ) -> dict:
     """Load SQLite checkpoint, apply late rows, recompute only affected cells, apply 3-slot R5."""
     if not os.path.isfile(checkpoint_path):
@@ -1226,6 +1291,7 @@ def run_late_update(
             base_diag={**base_diag, "mode": "checkpoint_plus_late"},
             baseline_answers=baseline_answers,
             late_diag=late_diag,
+            include_possible_sleeping=include_possible_sleeping,
         )
     finally:
         conn.close()

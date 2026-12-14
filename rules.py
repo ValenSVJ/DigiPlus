@@ -282,3 +282,86 @@ def detect_cell_sleeping_runs(
             }
         )
     return suspects
+
+
+POSSIBLE_DROP_MAX_RATIO = 0.25
+
+
+def detect_cell_possible_sleeping_runs(
+    slot_traffic: Sequence[Optional[int]],
+    slot_avail: Sequence[Optional[int]],
+    slot_rrc: Sequence[Optional[int]],
+    decomm_slot: Optional[int],
+    max_drop_ratio: float = POSSIBLE_DROP_MAX_RATIO,
+) -> List[dict]:
+    """Optional check for sharp Day 2 drops that do not reach zero.
+
+    Kept separate from confirmed sleeping cells (never alters A5). Requires at
+    least MIN_SLEEPING_SLOTS (1h) of contiguous available Day 2 readings with
+    non-zero traffic <= max_drop_ratio of Day 1 traffic at the same time.
+    """
+    end_limit = TOTAL_SLOTS if decomm_slot is None else min(TOTAL_SLOTS, decomm_slot)
+    candidate_runs: List[List[int]] = []
+    cur: List[int] = []
+
+    for s in range(DAY2_START_SLOT, end_limit):
+        avail = slot_avail[s]
+        traf = slot_traffic[s]
+        d1_s = s - DAY2_START_SLOT
+        d1_avail = slot_avail[d1_s]
+        d1_traf = slot_traffic[d1_s]
+        if (
+            avail is not None
+            and avail > 0
+            and traf is not None
+            and traf > 0
+            and d1_avail is not None
+            and d1_avail > 0
+            and d1_traf is not None
+            and d1_traf >= MIN_DAY1_MEDIAN_BYTES
+            and traf <= max_drop_ratio * d1_traf
+        ):
+            cur.append(s)
+        else:
+            if len(cur) >= MIN_SLEEPING_SLOTS:
+                candidate_runs.append(cur)
+            cur = []
+    if len(cur) >= MIN_SLEEPING_SLOTS:
+        candidate_runs.append(cur)
+
+    suspects: List[dict] = []
+    for run in candidate_runs:
+        d1_vals = [slot_traffic[s - DAY2_START_SLOT] or 0 for s in run]
+        d2_vals = [slot_traffic[s] or 0 for s in run]
+        d2_rrc_vals = [slot_rrc[s] or 0 for s in run if slot_rrc[s] is not None]
+
+        d1_sorted = sorted(d1_vals)
+        d1_median = d1_sorted[len(d1_sorted) // 2]
+        d1_mean = sum(d1_vals) / len(d1_vals)
+        d2_mean = sum(d2_vals) / len(d2_vals)
+        d2_max = max(d2_vals)
+        d2_rrc_max = max(d2_rrc_vals) if d2_rrc_vals else 0
+
+        if d1_median < MIN_DAY1_MEDIAN_BYTES:
+            continue
+        if not (0 < d2_mean < max_drop_ratio * d1_median):
+            continue
+        # Exclude runs already strict enough to trigger confirmed sleeping detection
+        if d2_mean <= MAX_DAY2_MEAN_BYTES and d2_mean < MAX_DAY2_TO_DAY1_RATIO * d1_median:
+            continue
+
+        suspects.append(
+            {
+                "start_slot": run[0],
+                "end_slot": run[-1],
+                "duration_slots": len(run),
+                "day1_paired_slots": len(d1_vals),
+                "day1_median_bytes": d1_median,
+                "day1_mean_bytes": d1_mean,
+                "day2_mean_bytes": d2_mean,
+                "day2_max_bytes": d2_max,
+                "day2_rrc_max": d2_rrc_max,
+                "drop_ratio": round(d2_mean / d1_median, 4),
+            }
+        )
+    return suspects

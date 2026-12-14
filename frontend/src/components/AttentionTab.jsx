@@ -3,17 +3,27 @@ import { formatDuration, humanizeReason, pickTzTime } from "../utils/time";
 
 function AttentionCard({ item, tz, onSelect }) {
   const isSleep = item.kind === "sleeping";
+  const isPossible = item.kind === "possible_sleeping";
+  const badgeClass = isSleep
+    ? "badge-sleeping"
+    : isPossible
+    ? "badge-planned"
+    : "badge-unplanned";
+  const badgeText = isSleep
+    ? "◆ Sleeping suspect"
+    : isPossible
+    ? "◇ Possible drop"
+    : "▲ Unplanned outage";
+  const cardClass = isSleep ? "is-sleeping" : isPossible ? "" : "is-unplanned";
   const startText = pickTzTime(item.start_utc, item.start_ist, tz);
   return (
     <button
       type="button"
-      className={`attention-card ${isSleep ? "is-sleeping" : "is-unplanned"}`}
+      className={`attention-card ${cardClass}`}
       onClick={(e) => onSelect(item.cells[0], item.cells, item, e.currentTarget)}
     >
       <div className="att-top">
-        <span className={`badge ${isSleep ? "badge-sleeping" : "badge-unplanned"}`}>
-          {isSleep ? "◆ Sleeping suspect" : "▲ Unplanned outage"}
-        </span>
+        <span className={`badge ${badgeClass}`}>{badgeText}</span>
         <span className="att-site">
           {item.site_id} · {item.vendor} ({item.cluster})
         </span>
@@ -30,6 +40,7 @@ function AttentionCard({ item, tz, onSelect }) {
 
 export default function AttentionTab({
   items,
+  possibleItems = [],
   filter,
   onChangeFilter,
   searchQuery,
@@ -41,6 +52,7 @@ export default function AttentionTab({
     return items.filter((item) => {
       if (filter === "sleeping" && item.kind !== "sleeping") return false;
       if (filter === "unplanned" && item.kind === "sleeping") return false;
+      if (filter === "possible") return false;
       if (!q) return true;
       return (
         item.site_id.toLowerCase().includes(q) ||
@@ -50,6 +62,20 @@ export default function AttentionTab({
       );
     });
   }, [items, filter, searchQuery]);
+
+  const filteredPossible = useMemo(() => {
+    if (filter !== "all" && filter !== "possible") return [];
+    const q = searchQuery.trim().toLowerCase();
+    return possibleItems.filter((item) => {
+      if (!q) return true;
+      return (
+        item.site_id.toLowerCase().includes(q) ||
+        item.cluster.toLowerCase().includes(q) ||
+        item.vendor.toLowerCase().includes(q) ||
+        item.cells.some((c) => c.toLowerCase().includes(q))
+      );
+    });
+  }, [possibleItems, filter, searchQuery]);
 
   const sleeping = filtered
     .filter((x) => x.kind === "sleeping")
@@ -99,10 +125,19 @@ export default function AttentionTab({
           >
             Unplanned ({items.filter((x) => x.kind !== "sleeping").length})
           </button>
+          {possibleItems.length > 0 && (
+            <button
+              type="button"
+              className={`tab-btn ${filter === "possible" ? "active" : ""}`}
+              onClick={() => onChangeFilter("possible")}
+            >
+              Possible ({possibleItems.length})
+            </button>
+          )}
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {filtered.length === 0 && filteredPossible.length === 0 ? (
         <div className="empty-state">No matching items require attention.</div>
       ) : (
         <>
@@ -126,6 +161,19 @@ export default function AttentionTab({
               </div>
               <div className="attention-grid">
                 {unplanned.map((item) => (
+                  <AttentionCard key={item.id} item={item} tz={tz} onSelect={onSelect} />
+                ))}
+              </div>
+            </>
+          )}
+
+          {filteredPossible.length > 0 && (
+            <>
+              <div className="attention-section-label">
+                Possible Sleeping Drops (Non-Zero) ({filteredPossible.length})
+              </div>
+              <div className="attention-grid">
+                {filteredPossible.map((item) => (
                   <AttentionCard key={item.id} item={item} tz={tz} onSelect={onSelect} />
                 ))}
               </div>

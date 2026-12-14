@@ -27,6 +27,7 @@ from rules import (
     DAY2_START_SLOT,
     TOTAL_SLOTS,
     SlotReading,
+    detect_cell_possible_sleeping_runs,
     detect_cell_sleeping_runs,
     rule_r1_deduplicate,
     rule_r2_is_slot_finalisable,
@@ -420,6 +421,88 @@ class TestRulesAndPipeline(unittest.TestCase):
                 )
             self.assertIn("0", str(ctx.exception))
             self.assertIn("crashed", str(ctx.exception).lower())
+
+    def test_optional_possible_sleeping_drop_off_by_default(self):
+        traffic = [None] * TOTAL_SLOTS
+        avail = [None] * TOTAL_SLOTS
+        rrc = [None] * TOTAL_SLOTS
+
+        # Day 1: 100 MB/slot; Day 2: sharp drop to 15 MB/slot (non-zero, 15%)
+        for i in range(12):
+            s1 = 60 + i
+            s2 = DAY2_START_SLOT + s1
+            traffic[s1] = 100_000_000
+            avail[s1] = 300
+            rrc[s1] = 30
+            traffic[s2] = 15_000_000
+            avail[s2] = 300
+            rrc[s2] = 4
+
+        # Strict check must NOT flag it
+        self.assertEqual(detect_cell_sleeping_runs(traffic, avail, rrc, None), [])
+        # Optional possible check flags it cleanly
+        poss = detect_cell_possible_sleeping_runs(traffic, avail, rrc, None)
+        self.assertEqual(len(poss), 1)
+        self.assertEqual(poss[0]["start_slot"], DAY2_START_SLOT + 60)
+
+        with tempfile.TemporaryDirectory() as td:
+            cells = {
+                "S1-1": {
+                    "cell_id": "S1-1",
+                    "site_id": "S1",
+                    "cluster": "CL1",
+                    "vendor": "ALPHA",
+                    "band_mhz": 700,
+                    "status": "active",
+                    "decommissioned_at": None,
+                    "decomm_ts": None,
+                    "decomm_slot": None,
+                }
+            }
+            rows = [("S1-1", 0, 1, 1000, 20.0, 1, 0, 1, 300)]
+            dl = 1000
+            for s in range(TOTAL_SLOTS):
+                if traffic[s] is not None:
+                    dl += traffic[s]
+                    rows.append(("S1-1", s, s + 2, dl, 20.0, rrc[s], 0, 1, avail[s]))
+            ckpt_path = os.path.join(td, "checkpoint.db")
+            _create_test_sqlite_checkpoint(
+                ckpt_path,
+                cells,
+                rows,
+                {"ALPHA": 20.0},
+                {
+                    "handover_ref": "NOC-8062",
+                    "A1": len(rows),
+                    "A2": 0.0,
+                    "A3": 0,
+                    "A4": 20.0,
+                    "A5": "",
+                },
+            )
+            late_empty = os.path.join(td, "empty_late.csv")
+            with open(late_empty, "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+            ans_path = os.path.join(td, "answers.json")
+
+            st_default = run_late_update(
+                late_empty, checkpoint_path=ckpt_path, answers_path=ans_path
+            )
+            self.assertEqual(st_default["possible_sleeping_suspects"], [])
+            self.assertEqual(st_default["sleeping_suspects"], [])
+
+            st_opt = run_late_update(
+                late_empty,
+                checkpoint_path=ckpt_path,
+                answers_path=ans_path,
+                include_possible_sleeping=True,
+            )
+            self.assertEqual(st_opt["sleeping_suspects"], [])
+            self.assertEqual(st_opt["answers"]["A5"], "")
+            self.assertEqual(len(st_opt["possible_sleeping_suspects"]), 1)
+            self.assertEqual(
+                st_opt["possible_sleeping_suspects"][0]["kind"], "possible_sleeping"
+            )
 
 
 if __name__ == "__main__":
