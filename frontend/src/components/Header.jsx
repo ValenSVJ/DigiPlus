@@ -2,6 +2,7 @@ import React from "react";
 
 export default function Header({
   handoverRef,
+  liveEnabled = false,
   tz,
   onChangeTz,
   theme,
@@ -22,6 +23,11 @@ export default function Header({
           <div className="brand-title-row">
             <h1>Night Shift Handover</h1>
             <span className="ref-badge">{handoverRef || "NOC-8062"}</span>
+            {liveEnabled && (
+              <span className="badge badge-ok" title="Live file updates active">
+                ● Live
+              </span>
+            )}
           </div>
           <p className="feed-window">{feedText}</p>
         </div>

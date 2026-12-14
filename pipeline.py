@@ -1146,13 +1146,15 @@ def run_pipeline(
     return state
 
 
-def run_late_update(
-    late_path: str,
+def apply_rows_to_checkpoint(
+    raw_rows,
+    source_label: str,
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
-    answers_path: str = "answers.json",
+    answers_path: Optional[str] = "answers.json",
     include_possible_sleeping: bool = False,
+    mode_label: str = "checkpoint_plus_late",
 ) -> dict:
-    """Load SQLite checkpoint, apply late rows, recompute only affected cells, apply 3-slot R5."""
+    """Apply an iterable of CSV dict rows onto SQLite checkpoint and recompute affected cells."""
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(
             f"Checkpoint not found at {checkpoint_path}. Run initial pass once first to build it."
@@ -1179,84 +1181,83 @@ def run_late_update(
         affected_cells = set()
         ts_slot_cache: Dict[str, int] = {}
 
-        with open(late_path, "r", newline="", encoding="utf-8") as fh:
-            for row_num, row in enumerate(csv.DictReader(fh), start=2):
-                late_rows_read += 1
-                try:
-                    cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
-                        _parse_kpi_row(row, cells, ts_slot_cache)
-                    )
-                except (ValueError, TypeError, KeyError) as exc:
-                    malformed_rows += 1
-                    logger.warning(
-                        "Skipping malformed row at %s:%d (%s)", late_path, row_num, exc
-                    )
-                    continue
-
-                if prb_raw is not None:
-                    v = cells[cid]["vendor"]
-                    if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
-                        vendor_max_prb[v] = prb_raw
-
-                candidate = SlotReading(
-                    slot_idx=slot_idx,
-                    ingest_seq=seq,
-                    dl_bytes_total=dl,
-                    prb_raw=prb_raw,
-                    rrc_conn=rrc,
-                    drop_calls=drops,
-                    call_attempts=attempts,
-                    avail_sec=avail,
+        for row_num, row in enumerate(raw_rows, start=2):
+            late_rows_read += 1
+            try:
+                cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
+                    _parse_kpi_row(row, cells, ts_slot_cache)
                 )
+            except (ValueError, TypeError, KeyError) as exc:
+                malformed_rows += 1
+                logger.warning(
+                    "Skipping malformed row at %s:%d (%s)", source_label, row_num, exc
+                )
+                continue
 
-                existing_row = conn.execute(
+            if prb_raw is not None:
+                v = cells[cid]["vendor"]
+                if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
+                    vendor_max_prb[v] = prb_raw
+
+            candidate = SlotReading(
+                slot_idx=slot_idx,
+                ingest_seq=seq,
+                dl_bytes_total=dl,
+                prb_raw=prb_raw,
+                rrc_conn=rrc,
+                drop_calls=drops,
+                call_attempts=attempts,
+                avail_sec=avail,
+            )
+
+            existing_row = conn.execute(
+                """
+                SELECT ingest_seq, dl_bytes_total, prb_raw,
+                       rrc_conn, drop_calls, call_attempts, avail_sec
+                FROM readings
+                WHERE cell_id = ? AND slot_idx = ?
+                """,
+                (cid, slot_idx),
+            ).fetchone()
+
+            if existing_row is None:
+                conn.execute(
                     """
-                    SELECT ingest_seq, dl_bytes_total, prb_raw,
-                           rrc_conn, drop_calls, call_attempts, avail_sec
-                    FROM readings
-                    WHERE cell_id = ? AND slot_idx = ?
+                    INSERT INTO readings (
+                        cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
+                        rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                     """,
-                    (cid, slot_idx),
-                ).fetchone()
-
-                if existing_row is None:
+                    (cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
+                )
+                gaps_filled += 1
+                affected_cells.add(cid)
+            else:
+                existing = SlotReading(
+                    slot_idx=slot_idx,
+                    ingest_seq=existing_row[0],
+                    dl_bytes_total=existing_row[1],
+                    prb_raw=existing_row[2],
+                    rrc_conn=existing_row[3],
+                    drop_calls=existing_row[4],
+                    call_attempts=existing_row[5],
+                    avail_sec=existing_row[6],
+                )
+                winner, _ = rule_r1_deduplicate(existing, candidate)
+                if winner is candidate:
                     conn.execute(
                         """
-                        INSERT INTO readings (
+                        INSERT OR REPLACE INTO readings (
                             cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
                             rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                         """,
                         (cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
                     )
-                    gaps_filled += 1
+                    readings_replaced += 1
                     affected_cells.add(cid)
                 else:
-                    existing = SlotReading(
-                        slot_idx=slot_idx,
-                        ingest_seq=existing_row[0],
-                        dl_bytes_total=existing_row[1],
-                        prb_raw=existing_row[2],
-                        rrc_conn=existing_row[3],
-                        drop_calls=existing_row[4],
-                        call_attempts=existing_row[5],
-                        avail_sec=existing_row[6],
-                    )
-                    winner, _ = rule_r1_deduplicate(existing, candidate)
-                    if winner is candidate:
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO readings (
-                                cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
-                                rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                            """,
-                            (cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
-                        )
-                        readings_replaced += 1
-                        affected_cells.add(cid)
-                    else:
-                        skipped_older_seq += 1
+                    skipped_older_seq += 1
 
         # Recompute traffic & KPIs ONLY for affected cells
         for cid in sorted(affected_cells):
@@ -1269,7 +1270,7 @@ def run_late_update(
         conn.commit()
 
         late_diag = {
-            "late_file": late_path,
+            "late_file": source_label,
             "late_rows_read": late_rows_read,
             "malformed_rows": malformed_rows,
             "gaps_filled": gaps_filled,
@@ -1288,7 +1289,7 @@ def run_late_update(
             global_vendor_max_prb=vendor_max_prb,
             min_down_slots=MIN_CONSECUTIVE_DOWN_SLOTS,
             elapsed_sec=time.perf_counter() - t0,
-            base_diag={**base_diag, "mode": "checkpoint_plus_late"},
+            base_diag={**base_diag, "mode": mode_label},
             baseline_answers=baseline_answers,
             late_diag=late_diag,
             include_possible_sleeping=include_possible_sleeping,
@@ -1298,10 +1299,100 @@ def run_late_update(
 
     os.replace(tmp_db, checkpoint_path)
 
-    with open(answers_path, "w", encoding="utf-8") as fh:
-        fh.write(_format_answers_json(state["answers"]))
+    if answers_path is not None:
+        with open(answers_path, "w", encoding="utf-8") as fh:
+            fh.write(_format_answers_json(state["answers"]))
 
     return state
+
+
+def run_late_update(
+    late_path: str,
+    checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
+    answers_path: Optional[str] = "answers.json",
+    include_possible_sleeping: bool = False,
+) -> dict:
+    """Load SQLite checkpoint, apply late rows, recompute only affected cells, apply 3-slot R5."""
+    with open(late_path, "r", newline="", encoding="utf-8") as fh:
+        return apply_rows_to_checkpoint(
+            raw_rows=csv.DictReader(fh),
+            source_label=late_path,
+            checkpoint_path=checkpoint_path,
+            answers_path=answers_path,
+            include_possible_sleeping=include_possible_sleeping,
+            mode_label="checkpoint_plus_late",
+        )
+
+
+class LiveFileFollower:
+    """Tails newly appended CSV lines on a file and incrementally updates the checkpoint."""
+
+    def __init__(
+        self,
+        watch_path: str,
+        checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
+        include_possible_sleeping: bool = False,
+        start_at_end: bool = False,
+    ) -> None:
+        self.watch_path = watch_path
+        self.checkpoint_path = checkpoint_path
+        self.include_possible_sleeping = include_possible_sleeping
+        self.header: Optional[str] = None
+        self.offset = 0
+        if start_at_end and os.path.isfile(watch_path):
+            with open(watch_path, "rb") as fh:
+                first_line = fh.readline()
+                if first_line.endswith(b"\n"):
+                    self.header = first_line.decode("utf-8").rstrip("\r\n")
+                fh.seek(0, os.SEEK_END)
+                self.offset = fh.tell()
+
+    def poll_once(self) -> Optional[dict]:
+        """Read any newly appended complete lines and return updated state, or None."""
+        if not os.path.isfile(self.watch_path):
+            return None
+
+        with open(self.watch_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size < self.offset:
+                # File rotated/truncated
+                self.offset = 0
+                self.header = None
+            if size == self.offset:
+                return None
+
+            fh.seek(self.offset)
+            chunk = fh.read()
+            last_nl = chunk.rfind(b"\n")
+            if last_nl == -1:
+                return None
+            complete_bytes = chunk[: last_nl + 1]
+            self.offset += last_nl + 1
+
+        text = complete_bytes.decode("utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return None
+
+        if self.header is None:
+            self.header = lines[0]
+            data_lines = lines[1:]
+        else:
+            data_lines = lines
+
+        if not data_lines:
+            return None
+
+        reader = csv.DictReader([self.header, *data_lines])
+        return apply_rows_to_checkpoint(
+            raw_rows=reader,
+            source_label=self.watch_path,
+            checkpoint_path=self.checkpoint_path,
+            answers_path=None,
+            include_possible_sleeping=self.include_possible_sleeping,
+            mode_label="live_follow",
+        )
 
 
 def print_diagnostics(state: dict) -> None:

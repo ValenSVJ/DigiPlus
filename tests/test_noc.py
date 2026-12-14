@@ -8,7 +8,9 @@ import sqlite3
 import tempfile
 import unittest
 
+from noc import ConsoleServer
 from pipeline import (
+    LiveFileFollower,
     _CellAccumulator,
     _recompute_cell_in_db,
     load_maintenance,
@@ -503,6 +505,79 @@ class TestRulesAndPipeline(unittest.TestCase):
             self.assertEqual(
                 st_opt["possible_sleeping_suspects"][0]["kind"], "possible_sleeping"
             )
+
+    def test_live_file_follower_appends_and_updates_console_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            cells = {
+                "S1-1": {
+                    "cell_id": "S1-1",
+                    "site_id": "S1",
+                    "cluster": "CL1",
+                    "vendor": "ALPHA",
+                    "band_mhz": 700,
+                    "status": "active",
+                    "decommissioned_at": None,
+                    "decomm_ts": None,
+                    "decomm_slot": None,
+                }
+            }
+            ckpt_path = os.path.join(td, "checkpoint.db")
+            _create_test_sqlite_checkpoint(
+                ckpt_path,
+                cells,
+                [("S1-1", 0, 1, 1000, 10.0, 1, 0, 1, 300)],
+                {"ALPHA": 10.0},
+                {
+                    "handover_ref": "NOC-8062",
+                    "A1": 1,
+                    "A2": 0.0,
+                    "A3": 0,
+                    "A4": 10.0,
+                    "A5": "",
+                },
+            )
+            feed_path = os.path.join(td, "live_feed.csv")
+            with open(feed_path, "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+
+            follower = LiveFileFollower(feed_path, checkpoint_path=ckpt_path)
+            self.assertIsNone(follower.poll_once())
+
+            # Append two down slots + one malformed line
+            with open(feed_path, "a", encoding="utf-8") as fh:
+                fh.write("2,2026-12-07T00:05:00Z,S1-1,1000,0.0,0,0,0,0\n")
+                fh.write("3,BAD_TS,S1-1,1000,0.0,0,0,0,0\n")
+                fh.write("4,2026-12-07T00:10:00Z,S1-1,1000,0.0,0,0,0,0\n")
+
+            with self.assertLogs("noc.pipeline", level="WARNING"):
+                st1 = follower.poll_once()
+            self.assertIsNotNone(st1)
+            self.assertEqual(st1["diagnostics"]["late_update"]["gaps_filled"], 2)
+            self.assertEqual(st1["diagnostics"]["late_update"]["malformed_rows"], 1)
+            self.assertEqual(st1["answers"]["A7"], 0)
+
+            server = ConsoleServer(
+                ("127.0.0.1", 0), st1, live_enabled=True, live_file=feed_path
+            )
+            try:
+                self.assertEqual(server.overview_payload["live"]["seq"], 0)
+                self.assertEqual(server.overview_payload["headline"]["unplanned_incidents"], 0)
+
+                # Polling with no new bytes returns None
+                self.assertIsNone(follower.poll_once())
+
+                # Append 3rd consecutive down slot -> incident created & console updated
+                with open(feed_path, "a", encoding="utf-8") as fh:
+                    fh.write("5,2026-12-07T00:15:00Z,S1-1,500001000,0.0,0,0,0,0\n")
+
+                st2 = follower.poll_once()
+                self.assertIsNotNone(st2)
+                server.update_state(st2)
+                self.assertEqual(server.overview_payload["live"]["seq"], 1)
+                self.assertEqual(server.overview_payload["headline"]["unplanned_incidents"], 1)
+                self.assertEqual(server.overview_payload["headline"]["total_traffic_gb"], 0.50)
+            finally:
+                server.server_close()
 
 
 if __name__ == "__main__":

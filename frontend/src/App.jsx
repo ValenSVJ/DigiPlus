@@ -80,6 +80,35 @@ export default function App() {
     loadAll();
   }, [loadAll]);
 
+  const liveEnabled = Boolean(overview?.live?.enabled);
+  const liveSeq = overview?.live?.seq ?? 0;
+
+  useEffect(() => {
+    if (!liveEnabled) return undefined;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch("/api/overview");
+        if (!res.ok) return;
+        const ov = await res.json();
+        if (ov?.live?.seq !== liveSeq) {
+          const [tlRes, incRes] = await Promise.all([
+            fetch("/api/timeline"),
+            fetch("/api/incidents"),
+          ]);
+          if (tlRes.ok && incRes.ok) {
+            const [tl, inc] = await Promise.all([tlRes.json(), incRes.json()]);
+            setOverview(ov);
+            setTimeline(tl);
+            setIncidents(inc.incidents || []);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors; user can still click Reload.
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [liveEnabled, liveSeq]);
+
   const siteCellTotals = useMemo(() => {
     const counts = {};
     for (const row of timeline?.rows || []) {
@@ -155,6 +184,7 @@ export default function App() {
 
       <Header
         handoverRef={overview?.handover_ref || "NOC-8062"}
+        liveEnabled={liveEnabled}
         tz={tz}
         onChangeTz={setTz}
         theme={theme}

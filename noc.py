@@ -8,14 +8,16 @@ import json
 import mimetypes
 import os
 import sys
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pipeline import (
     DEFAULT_CHECKPOINT_PATH,
     HANDOVER_REF,
+    LiveFileFollower,
     print_diagnostics,
     run_late_update,
     run_pipeline,
@@ -59,20 +61,55 @@ class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple, state: dict) -> None:
+    def __init__(
+        self,
+        server_address: tuple,
+        state: dict,
+        live_enabled: bool = False,
+        live_file: Optional[str] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.live_enabled = live_enabled
+        self.live_file = live_file
+        self.live_seq = 0
         self.state = state
-        self.overview_payload = self._make_overview(state)
+        self.overview_payload = self._make_overview(
+            state, live_enabled=live_enabled, live_seq=self.live_seq, live_file=live_file
+        )
         self.timeline_payload = self._make_timeline(state)
         super().__init__(server_address, ConsoleRequestHandler)
 
+    def update_state(self, new_state: dict) -> None:
+        """Atomically swap pipeline state and cached API payloads for live mode."""
+        with self._lock:
+            self.live_seq += 1
+            self.state = new_state
+            self.overview_payload = self._make_overview(
+                new_state,
+                live_enabled=self.live_enabled,
+                live_seq=self.live_seq,
+                live_file=self.live_file,
+            )
+            self.timeline_payload = self._make_timeline(new_state)
+
     @staticmethod
-    def _make_overview(state: dict) -> dict:
+    def _make_overview(
+        state: dict,
+        live_enabled: bool = False,
+        live_seq: int = 0,
+        live_file: Optional[str] = None,
+    ) -> dict:
         ans = state["answers"]
         diag = state["diagnostics"]
         return {
             "handover_ref": HANDOVER_REF,
             "summary_sentence": build_summary_sentence(state),
             "answers": ans,
+            "live": {
+                "enabled": live_enabled,
+                "seq": live_seq,
+                "file": live_file,
+            },
             "headline": {
                 "unplanned_incidents": ans.get("A7", ans["A3"]),
                 "planned_incidents": diag["planned_incidents"],
@@ -147,10 +184,13 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        state = self.server.state
+        with self.server._lock:
+            state = self.server.state
+            overview_payload = self.server.overview_payload
+            timeline_payload = self.server.timeline_payload
 
         if path == "/api/overview":
-            self._send_json(self.server.overview_payload)
+            self._send_json(overview_payload)
             return
 
         if path == "/api/answers":
@@ -189,7 +229,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/timeline":
-            self._send_json(self.server.timeline_payload)
+            self._send_json(timeline_payload)
             return
 
         if path == "/api/cells":
@@ -283,6 +323,17 @@ def main() -> None:
         action="store_true",
         help="Also detect sharp non-zero Day 2 drops as 'possible' (off by default)",
     )
+    parser.add_argument(
+        "--live",
+        default=None,
+        help="Optional CSV file path to tail for newly appended rows in live mode (off by default)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=1.0,
+        help="Live mode poll interval in seconds (default 1.0)",
+    )
     args = parser.parse_args()
 
     data_dir = os.path.join(BASE_DIR, "given_data")
@@ -307,7 +358,36 @@ def main() -> None:
     if args.pipeline_only:
         return
 
-    server = ConsoleServer((args.host, args.port), state)
+    server = ConsoleServer(
+        (args.host, args.port),
+        state,
+        live_enabled=bool(args.live),
+        live_file=args.live,
+    )
+    stop_event = threading.Event()
+    if args.live:
+        follower = LiveFileFollower(
+            watch_path=args.live,
+            checkpoint_path=args.checkpoint,
+            include_possible_sleeping=args.include_possible_sleeping,
+            start_at_end=False,
+        )
+
+        def _live_loop() -> None:
+            while not stop_event.wait(timeout=max(0.2, args.poll_interval)):
+                try:
+                    updated = follower.poll_once()
+                    if updated is not None:
+                        server.update_state(updated)
+                        print_diagnostics(updated)
+                        sys.stdout.flush()
+                except Exception as exc:
+                    print(f"Live follower error: {exc}", file=sys.stderr)
+
+        t = threading.Thread(target=_live_loop, name="live-follower", daemon=True)
+        t.start()
+        print(f"Live mode enabled: tailing {args.live} every {args.poll_interval:.1f}s")
+
     print(f"Console UI ready at http://{args.host}:{args.port}/ (handover_ref={HANDOVER_REF})")
     sys.stdout.flush()
     try:
@@ -315,6 +395,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nShutting down NOC console server.")
     finally:
+        stop_event.set()
         server.server_close()
 
 
