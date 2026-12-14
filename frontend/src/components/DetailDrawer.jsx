@@ -3,7 +3,9 @@ import {
   DAY2_SLOT,
   cssVar,
   formatDuration,
-  slotTimeOfDayLabel,
+  humanizeReason,
+  pickTzTime,
+  slotTimeOfDay,
 } from "../utils/time";
 
 function getShadedRanges(prob) {
@@ -28,7 +30,13 @@ function getShadedRanges(prob) {
   return ranges;
 }
 
-export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) {
+export default function DetailDrawer({
+  context,
+  tz,
+  theme,
+  onClose,
+  onSwitchCell,
+}) {
   const [cellData, setCellData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -95,7 +103,6 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     cellData?.incidents?.[0] ||
     null;
 
-  // Draw Day 1 vs Day 2 chart with shaded & day-labelled problem period
   useEffect(() => {
     const canvas = chartRef.current;
     if (!canvas || !cellData) return;
@@ -103,7 +110,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     const d1 = cellData.day1_traffic_mb;
     const d2 = cellData.day2_traffic_mb;
     const width = 680;
-    const height = 285;
+    const height = 275;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -112,7 +119,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const pad = { top: 24, right: 16, bottom: 44, left: 56 };
+    const pad = { top: 24, right: 16, bottom: 32, left: 56 };
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
@@ -126,7 +133,6 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     const xFor = (i) => pad.left + (i / (DAY2_SLOT - 1)) * plotW;
     const yFor = (v) => pad.top + plotH - (v / yMax) * plotH;
 
-    // Horizontal grid & Y labels
     const gridColor = cssVar("--border");
     const textColor = cssVar("--text-muted");
     ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -145,23 +151,20 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
       ctx.fillText(`${Math.round(val)} MB`, pad.left - 6, y);
     }
 
-    // X ticks every 4 hours
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (let s = 0; s < DAY2_SLOT; s += 48) {
       const x = xFor(s);
-      const lbl = slotTimeOfDayLabel(s);
+      const lbl = slotTimeOfDay(s, tz);
       ctx.strokeStyle = gridColor;
       ctx.beginPath();
       ctx.moveTo(x, pad.top);
       ctx.lineTo(x, pad.top + plotH);
       ctx.stroke();
       ctx.fillStyle = textColor;
-      ctx.fillText(lbl.utc.replace(" UTC", "Z"), x, pad.top + plotH + 6);
-      ctx.fillText(lbl.ist, x, pad.top + plotH + 20);
+      ctx.fillText(lbl, x, pad.top + plotH + 8);
     }
 
-    // Shaded problem period with explicit Day label
     const shaded = getShadedRanges(activeProblem);
     const isSleep = activeProblem?.kind === "sleeping";
     const isPlanned = Boolean(activeProblem?.planned);
@@ -191,7 +194,6 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
       ctx.lineTo(sx1, pad.top + plotH);
       ctx.stroke();
 
-      // Label shaded window with its day directly on the chart
       const tag = `${rng.dayLabel} · ${kindWord}`;
       ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
       const textW = ctx.measureText(tag).width + 10;
@@ -205,7 +207,6 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
       ctx.fillText(tag, boxX + textW / 2, 12);
     }
 
-    // Lines
     const drawSeries = (arr, color, dashed, lineWidth) => {
       ctx.save();
       ctx.strokeStyle = color;
@@ -236,7 +237,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     drawSeries(d2, cssVar("--accent"), false, 2.25);
 
     geomRef.current = { pad, plotW, width };
-  }, [cellData, activeProblem, theme]);
+  }, [cellData, activeProblem, theme, tz]);
 
   function handleChartMouseMove(e) {
     if (!chartRef.current || !cellData || !geomRef.current) return;
@@ -255,7 +256,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
     setChartHover({
       x: Math.max(8, Math.min(window.innerWidth - 290, e.clientX + 14)),
       y: Math.max(8, Math.min(window.innerHeight - 110, e.clientY + 14)),
-      lbl: slotTimeOfDayLabel(idx),
+      lbl: slotTimeOfDay(idx, tz),
       d1: cellData.day1_traffic_mb[idx],
       d2: cellData.day2_traffic_mb[idx],
       prb2: cellData.series.prb[s2],
@@ -281,11 +282,11 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
   );
   const isDecomm = Boolean(cell?.is_decommissioned);
 
-  const downCount = cellData
-    ? (cellData.series.avail_sec || []).filter((v) => v === 0).length
+  const downMinutes = cellData
+    ? (cellData.series.avail_sec || []).filter((v) => v === 0).length * 5
     : 0;
-  const missingCount = cellData
-    ? (cellData.series.avail_sec || []).filter((v) => v === null).length
+  const missingMinutes = cellData
+    ? (cellData.series.avail_sec || []).filter((v) => v === null).length * 5
     : 0;
 
   return (
@@ -322,7 +323,6 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
             {cell && (
               <p className="drawer-meta">
                 Cluster {cell.cluster} · Vendor {cell.vendor} · {cell.band_mhz} MHz · Status: {cell.status}
-                {cell.decommissioned_at ? ` (${cell.decommissioned_at})` : ""}
               </p>
             )}
           </div>
@@ -362,25 +362,24 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
                   : activeProblem.planned
                   ? `▒ Planned Outage (${activeProblem.ticket})`
                   : "▲ Unplanned Outage"}{" "}
-                · {formatDuration(activeProblem.duration_min)} ({activeProblem.duration_slots} slots)
+                · {formatDuration(activeProblem.duration_min)}
               </strong>
               <div className="mono" style={{ fontSize: "0.76rem", marginBottom: "4px" }}>
-                {activeProblem.start_utc} → {activeProblem.end_utc}
-                <br />
-                {activeProblem.start_ist} → {activeProblem.end_ist}
+                {pickTzTime(activeProblem.start_utc, activeProblem.start_ist, tz)} →{" "}
+                {pickTzTime(activeProblem.end_utc, activeProblem.end_ist, tz)}
               </div>
-              <div>{activeProblem.reason}</div>
+              <div>{humanizeReason(activeProblem.reason)}</div>
             </div>
           )}
 
           {loading && (
             <div className="status-banner status-loading" role="status">
-              Loading cell telemetry…
+              Loading cell traffic…
             </div>
           )}
           {error && (
             <div className="status-banner status-error" role="alert">
-              Failed to load cell telemetry: {error}
+              Failed to load cell traffic: {error}
             </div>
           )}
 
@@ -389,17 +388,17 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
               <div className="chart-card">
                 <div className="chart-header">
                   <div>
-                    <h3>Day 1 vs Day 2 Traffic Overlay</h3>
+                    <h3>Day 1 vs Day 2 Traffic</h3>
                     <p className="chart-sub">
-                      5-minute downlink volume (MB) by time of day (UTC &amp; IST)
+                      Downlink volume (MB per 5 min) in {tz}
                     </p>
                   </div>
                   <div className="chart-legend">
                     <span className="chart-leg-item">
-                      <span className="leg-line leg-d1" /> Day 1 (Dec 7 UTC)
+                      <span className="leg-line leg-d1" /> Day 1
                     </span>
                     <span className="chart-leg-item">
-                      <span className="leg-line leg-d2" /> Day 2 (Dec 8 UTC)
+                      <span className="leg-line leg-d2" /> Day 2
                     </span>
                     <span className="chart-leg-item">
                       <span className="leg-shade" /> Problem period
@@ -411,7 +410,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
                     ref={chartRef}
                     className="detail-chart"
                     width={680}
-                    height={285}
+                    height={275}
                     onMouseMove={handleChartMouseMove}
                     onMouseLeave={() => setChartHover(null)}
                   />
@@ -428,22 +427,21 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
                   <div className="stat-mini-val">{cell.mean_prb.toFixed(2)}%</div>
                 </div>
                 <div className="stat-mini">
-                  <div className="stat-mini-label">Down Slots</div>
-                  <div className="stat-mini-val">
-                    {downCount} ({downCount * 5}m)
-                  </div>
+                  <div className="stat-mini-label">Total Downtime</div>
+                  <div className="stat-mini-val">{formatDuration(downMinutes)}</div>
                 </div>
                 <div className="stat-mini">
-                  <div className="stat-mini-label">Missing Slots</div>
-                  <div className="stat-mini-val">{missingCount}</div>
+                  <div className="stat-mini-label">Missing Data</div>
+                  <div className="stat-mini-val">{formatDuration(missingMinutes)}</div>
                 </div>
               </div>
 
               <div className="detail-events-list">
                 {cellData.sleeping.map((s) => (
                   <div key={s.id} className="detail-event-item">
-                    <strong>Sleeping Suspect:</strong> {s.start_utc} ({s.start_ist}) ·{" "}
-                    {formatDuration(s.duration_min)} — {s.reason}
+                    <strong>Sleeping Suspect:</strong>{" "}
+                    {pickTzTime(s.start_utc, s.start_ist, tz)} ·{" "}
+                    {formatDuration(s.duration_min)} — {humanizeReason(s.reason)}
                   </div>
                 ))}
                 {cellData.incidents.map((inc) => (
@@ -451,14 +449,14 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
                     <strong>
                       {inc.planned ? "Planned Outage" : "Unplanned Outage"} ({inc.id}):
                     </strong>{" "}
-                    {inc.start_utc} ({inc.start_ist}) · {formatDuration(inc.duration_min)} —{" "}
-                    {inc.reason}
+                    {pickTzTime(inc.start_utc, inc.start_ist, tz)} ·{" "}
+                    {formatDuration(inc.duration_min)} — {humanizeReason(inc.reason)}
                   </div>
                 ))}
                 {cellData.maintenance_windows.map((w) => (
                   <div key={w.ticket} className="detail-event-item">
                     <strong>Approved Maintenance ({w.ticket}):</strong> {w.activity} ·{" "}
-                    {w.start_utc} / {w.start_ist} (
+                    {pickTzTime(w.start_utc, w.start_ist, tz)} (
                     {w.matched_incident ? "outage matched" : "no outage observed"})
                   </div>
                 ))}
@@ -474,9 +472,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
           role="tooltip"
           style={{ left: chartHover.x, top: chartHover.y }}
         >
-          <div className="tooltip-title">
-            {chartHover.lbl.utc} / {chartHover.lbl.ist}
-          </div>
+          <div className="tooltip-title">{chartHover.lbl}</div>
           <div className="tooltip-row">
             Day 1 traffic: {chartHover.d1 !== null ? `${chartHover.d1.toFixed(1)} MB` : "missing"}
           </div>
@@ -484,7 +480,7 @@ export default function DetailDrawer({ context, theme, onClose, onSwitchCell }) 
             Day 2 traffic: {chartHover.d2 !== null ? `${chartHover.d2.toFixed(1)} MB` : "missing"}
           </div>
           <div className="tooltip-row">
-            Day 2 PRB: {chartHover.prb2 !== null ? `${chartHover.prb2.toFixed(1)}%` : "—"} · RRC:{" "}
+            Day 2 PRB: {chartHover.prb2 !== null ? `${chartHover.prb2.toFixed(1)}%` : "—"} · Connections:{" "}
             {chartHover.rrc2 !== null ? chartHover.rrc2 : "—"}
           </div>
         </div>

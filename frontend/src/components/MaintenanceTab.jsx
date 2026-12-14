@@ -1,6 +1,18 @@
-import React from "react";
+import React, { useMemo } from "react";
+import { pickTzTime } from "../utils/time";
 
-export default function MaintenanceTab({ windows }) {
+export default function MaintenanceTab({ windows, searchQuery, tz }) {
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return windows;
+    return windows.filter(
+      (w) =>
+        w.site_id.toLowerCase().includes(q) ||
+        w.ticket.toLowerCase().includes(q) ||
+        w.activity.toLowerCase().includes(q)
+    );
+  }, [windows, searchQuery]);
+
   return (
     <section
       id="panel-maintenance"
@@ -12,14 +24,14 @@ export default function MaintenanceTab({ windows }) {
         <div>
           <h2>Approved Maintenance Windows</h2>
           <p className="panel-subtitle">
-            All {windows.length} approved windows from maintenance.csv. Windows with no observed outage indicate work caused no downtime or did not occur.
+            Approved change windows. Windows with no observed outage indicate work caused no downtime or did not occur.
           </p>
         </div>
-        <span className="count-pill">{windows.length} windows</span>
+        <span className="count-pill">{filtered.length} windows</span>
       </div>
 
-      {windows.length === 0 ? (
-        <div className="empty-state">No maintenance windows found.</div>
+      {filtered.length === 0 ? (
+        <div className="empty-state">No maintenance windows match this search.</div>
       ) : (
         <div className="table-wrap">
           <table className="data-table">
@@ -28,13 +40,12 @@ export default function MaintenanceTab({ windows }) {
                 <th>Ticket</th>
                 <th>Site</th>
                 <th>Activity</th>
-                <th>Window (UTC)</th>
-                <th>Window (IST)</th>
+                <th>Window ({tz})</th>
                 <th>Observed Status</th>
               </tr>
             </thead>
             <tbody>
-              {windows.map((w) => (
+              {filtered.map((w) => (
                 <tr key={w.ticket}>
                   <td className="mono">
                     <strong>{w.ticket}</strong>
@@ -42,10 +53,8 @@ export default function MaintenanceTab({ windows }) {
                   <td className="mono">{w.site_id}</td>
                   <td>{w.activity}</td>
                   <td className="mono">
-                    {w.start_utc} → {w.end_utc}
-                  </td>
-                  <td className="mono">
-                    {w.start_ist} → {w.end_ist}
+                    {pickTzTime(w.start_utc, w.start_ist, tz)} →{" "}
+                    {pickTzTime(w.end_utc, w.end_ist, tz)}
                   </td>
                   <td>
                     {w.matched_incident ? (

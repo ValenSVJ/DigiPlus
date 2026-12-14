@@ -4,7 +4,8 @@ import {
   STATE_LABELS,
   TOTAL_SLOTS,
   cssVar,
-  slotToTimePair,
+  formatSlotShort,
+  formatSlotTime,
 } from "../utils/time";
 
 const ROW_H = 18;
@@ -14,20 +15,22 @@ export default function TimelineTab({
   timeline,
   incidents,
   attentionItems,
+  searchQuery,
+  problemOnly,
+  onToggleProblemOnly,
+  onClearSearch,
+  tz,
   theme,
   onSelectCell,
 }) {
-  const [search, setSearch] = useState("");
-  const [problemOnly, setProblemOnly] = useState(true);
   const [hoverInfo, setHoverInfo] = useState(null);
-
   const axisRef = useRef(null);
   const canvasRef = useRef(null);
 
   const allRows = timeline ? timeline.rows : [];
 
   const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     return allRows.filter((row) => {
       if (problemOnly && !row.is_problem) return false;
       if (!q) return true;
@@ -38,7 +41,7 @@ export default function TimelineTab({
         row.vendor.toLowerCase().includes(q)
       );
     });
-  }, [allRows, problemOnly, search]);
+  }, [allRows, problemOnly, searchQuery]);
 
   function findRowProblem(row) {
     const sus = attentionItems.find(
@@ -54,13 +57,12 @@ export default function TimelineTab({
     onSelectCell(row.cell_id, cells, prob, triggerEl);
   }
 
-  // Draw UTC/IST axis
   useEffect(() => {
     const canvas = axisRef.current;
     if (!canvas || filteredRows.length === 0) return;
 
     const width = TOTAL_SLOTS * SLOT_W;
-    const height = 44;
+    const height = 36;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -76,7 +78,7 @@ export default function TimelineTab({
     const gridColor = cssVar("--border");
 
     ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.textBaseline = "top";
+    ctx.textBaseline = "middle";
 
     for (let s = 0; s <= TOTAL_SLOTS; s += 72) {
       const x = Math.min(width - 1, s * SLOT_W);
@@ -88,18 +90,13 @@ export default function TimelineTab({
       ctx.stroke();
 
       if (s < TOTAL_SLOTS) {
-        const tp = slotToTimePair(s);
-        const utcShort = tp.utc.slice(5, 16) + "Z";
-        const istShort = tp.ist.slice(5, 16) + " IST";
+        const label = formatSlotShort(s, tz);
         ctx.fillStyle = s === DAY2_SLOT ? strongColor : textColor;
-        ctx.fillText(s === DAY2_SLOT ? `DAY 2 · ${utcShort}` : utcShort, x + 4, 5);
-        ctx.fillStyle = textColor;
-        ctx.fillText(istShort, x + 4, 21);
+        ctx.fillText(s === DAY2_SLOT ? `Day 2 · ${label}` : label, x + 5, height / 2);
       }
     }
-  }, [filteredRows.length, theme]);
+  }, [filteredRows.length, theme, tz]);
 
-  // Draw cell × slot canvas
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || filteredRows.length === 0) return;
@@ -202,16 +199,15 @@ export default function TimelineTab({
     const rowIdx = Math.max(0, Math.min(filteredRows.length - 1, Math.floor(y / ROW_H)));
     const row = filteredRows[rowIdx];
     const st = row.states[slotIdx];
-    const tp = slotToTimePair(slotIdx);
     const maintMatch = (row.maint || []).find(([a, b]) => slotIdx >= a && slotIdx < b);
 
     setHoverInfo({
-      x: Math.max(8, Math.min(window.innerWidth - 310, e.clientX + 14)),
-      y: Math.max(8, Math.min(window.innerHeight - 140, e.clientY + 14)),
+      x: Math.max(8, Math.min(window.innerWidth - 300, e.clientX + 14)),
+      y: Math.max(8, Math.min(window.innerHeight - 130, e.clientY + 14)),
       row,
-      slotIdx,
+      dayLabel: slotIdx >= DAY2_SLOT ? "Day 2" : "Day 1",
+      timeText: formatSlotTime(slotIdx, tz),
       statusLabel: STATE_LABELS[st] || "Unknown",
-      tp,
       maintTicket: maintMatch ? maintMatch[2] : null,
     });
   }
@@ -235,29 +231,18 @@ export default function TimelineTab({
     >
       <div className="panel-header">
         <div>
-          <h2>Network Timeline Map ({allRows.length} Cells × 576 Slots)</h2>
+          <h2>Network Availability Timeline ({allRows.length} Cells · 48 Hours)</h2>
           <p className="panel-subtitle">
-            Grouped by site across 48 hours (5-min slots). Tan shading marks maintenance windows; dashed divider marks Day 2 start.
+            Grouped by site. Shaded tan bands show approved maintenance windows; dashed line marks Day 2.
           </p>
         </div>
         <div className="timeline-controls">
-          <label className="search-wrap" htmlFor="timeline-search">
-            <span className="sr-only">Search by cell or site</span>
-            <input
-              id="timeline-search"
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search cell, site, vendor, cluster…"
-              autoComplete="off"
-            />
-          </label>
           <label className="toggle-check" htmlFor="problem-only-toggle">
             <input
               id="problem-only-toggle"
               type="checkbox"
               checked={problemOnly}
-              onChange={(e) => setProblemOnly(e.target.checked)}
+              onChange={(e) => onToggleProblemOnly(e.target.checked)}
             />
             <span>Problem cells only</span>
           </label>
@@ -272,10 +257,10 @@ export default function TimelineTab({
           <span className="swatch swatch-up" aria-hidden="true">●</span> Up
         </span>
         <span className="legend-item" role="listitem">
-          <span className="swatch swatch-down" aria-hidden="true">▲</span> Down (avail=0)
+          <span className="swatch swatch-down" aria-hidden="true">▲</span> Down
         </span>
         <span className="legend-item" role="listitem">
-          <span className="swatch swatch-missing" aria-hidden="true">◌</span> Missing row
+          <span className="swatch swatch-missing" aria-hidden="true">◌</span> Missing data
         </span>
         <span className="legend-item" role="listitem">
           <span className="swatch swatch-sleeping" aria-hidden="true">◆</span> Sleeping suspect
@@ -295,22 +280,22 @@ export default function TimelineTab({
             type="button"
             className="btn btn-sm"
             onClick={() => {
-              setSearch("");
-              setProblemOnly(false);
+              onClearSearch();
+              onToggleProblemOnly(false);
             }}
           >
-            Clear filters
+            Show all cells
           </button>
         </div>
       ) : (
         <div
           className="timeline-viewport"
           tabIndex={0}
-          aria-label="Cell availability and status timeline"
+          aria-label="Cell availability timeline"
         >
           <div className="timeline-sticky-top">
             <div className="timeline-corner">Cell / Site</div>
-            <canvas ref={axisRef} className="timeline-axis" height={44} />
+            <canvas ref={axisRef} className="timeline-axis" height={36} />
           </div>
           <div className="timeline-body">
             <div className="timeline-labels" role="list">
@@ -373,15 +358,13 @@ export default function TimelineTab({
             {hoverInfo.row.cluster} · {hoverInfo.row.vendor} · {hoverInfo.row.band_mhz} MHz
           </div>
           <div className="tooltip-row">
-            Slot {hoverInfo.slotIdx} ({hoverInfo.slotIdx >= DAY2_SLOT ? "Day 2" : "Day 1"})
+            {hoverInfo.dayLabel} · {hoverInfo.timeText}
           </div>
-          <div className="tooltip-row">{hoverInfo.tp.utc}</div>
-          <div className="tooltip-row">{hoverInfo.tp.ist}</div>
           <div className="tooltip-row">
             Status: <strong>{hoverInfo.statusLabel}</strong>
           </div>
           {hoverInfo.maintTicket && (
-            <div className="tooltip-row">Maint window: {hoverInfo.maintTicket}</div>
+            <div className="tooltip-row">Maintenance: {hoverInfo.maintTicket}</div>
           )}
         </div>
       )}

@@ -5,9 +5,9 @@ export const TOTAL_SLOTS = 576;
 export const DAY2_SLOT = 288;
 
 export const STATE_LABELS = {
-  0: "Missing row",
+  0: "Missing data",
   1: "Up",
-  2: "Down (avail_sec = 0)",
+  2: "Down",
   3: "Sleeping suspect",
   4: "Decommissioned",
 };
@@ -32,23 +32,29 @@ export function formatIstFromMs(ms) {
   );
 }
 
-export function slotToTimePair(slotIdx) {
+export function formatSlotTime(slotIdx, tz = "UTC") {
   const ms = FEED_START_MS + slotIdx * SLOT_MS;
-  return {
-    utc: formatUtcFromMs(ms),
-    ist: formatIstFromMs(ms),
-  };
+  return tz === "IST" ? formatIstFromMs(ms) : formatUtcFromMs(ms);
 }
 
-export function slotTimeOfDayLabel(slotInDay) {
+export function formatSlotShort(slotIdx, tz = "UTC") {
+  const full = formatSlotTime(slotIdx, tz);
+  // "2026-12-08 05:30 IST" -> "Dec 8, 05:30 IST"
+  const monthDay = full.slice(5, 10);
+  const day = Number(monthDay.slice(3, 5));
+  const timePart = full.slice(11);
+  return `Dec ${day}, ${timePart}`;
+}
+
+export function pickTzTime(utcStr, istStr, tz = "UTC") {
+  return tz === "IST" ? istStr : utcStr;
+}
+
+export function slotTimeOfDay(slotInDay, tz = "UTC") {
   const utcMs = Date.UTC(2026, 11, 8, 0, 0, 0) + slotInDay * SLOT_MS;
-  const istMs = utcMs + IST_OFFSET_MS;
-  const u = new Date(utcMs);
-  const i = new Date(istMs);
-  return {
-    utc: `${pad2(u.getUTCHours())}:${pad2(u.getUTCMinutes())} UTC`,
-    ist: `${pad2(i.getUTCHours())}:${pad2(i.getUTCMinutes())} IST`,
-  };
+  const ms = tz === "IST" ? utcMs + IST_OFFSET_MS : utcMs;
+  const d = new Date(ms);
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())} ${tz}`;
 }
 
 export function formatDuration(minutes) {
@@ -57,6 +63,15 @@ export function formatDuration(minutes) {
   if (h === 0) return `${m}m`;
   if (m === 0) return `${h}h`;
   return `${h}h ${m}m`;
+}
+
+export function humanizeReason(reason) {
+  if (!reason) return "";
+  return reason
+    .replaceAll("(avail_sec = 0)", "(zero availability)")
+    .replaceAll("(avail_sec>0)", "(cell available)")
+    .replaceAll("/slot", " per 5m")
+    .replaceAll("RRC", "connections");
 }
 
 export function cssVar(name) {
