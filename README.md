@@ -2,7 +2,7 @@ DGP1.eyJ2IjoxLCJyIjoiMjMxMDI2IiwibiI6IlZhbGVuIERzaWx2YSIsInMiOjE3OTcyMjc1MTg3ODk
 
 # Night Shift Handover (`NOC-8062`)
 
-An operations console and streaming telemetry pipeline built with the Python standard library and plain HTML, CSS, and JavaScript. Designed for an incoming NOC engineer to see within seconds what broke overnight, how much traffic was carried, and which cells appear available while carrying no traffic.
+An operations console and streaming telemetry pipeline built with the Python standard library and a React (Vite) frontend compiled into `static/`. Designed for an incoming NOC engineer to see within seconds what broke overnight, how much traffic was carried, and which cells appear available while carrying no traffic.
 
 ## Run Steps
 
@@ -33,7 +33,7 @@ An operations console and streaming telemetry pipeline built with the Python sta
   - Partitions rows deterministically by `cell_id` (`zlib.crc32(cell_id) % 4`) across 4 worker processes (`multiprocessing`) connected via bounded queues (`maxsize=512`).
   - Tracks the stream watermark (`max slot seen`) and finalises slots only once they are safely past the 2-hour late-arrival horizon (`slot_idx < watermark_slot - 24`), flushing remaining slots in strict chronological order at EOF.
 - **HTTP API & Static Console (`noc.py` + `static/`)**:
-  - `ThreadingHTTPServer` serves `/api/overview`, `/api/answers`, `/api/incidents`, `/api/suspects`, `/api/timeline`, `/api/cells`, and `/api/cell/<cell_id>` (every JSON response includes `"handover_ref": "NOC-8062"`), plus the zero-dependency HTML/CSS/JS console showing post-change telemetry.
+  - `ThreadingHTTPServer` serves `/api/overview`, `/api/answers`, `/api/incidents`, `/api/suspects`, `/api/timeline`, `/api/cells`, and `/api/cell/<cell_id>` (every JSON response includes `"handover_ref": "NOC-8062"`), plus the pre-built React + Vite console in `static/` (with locally bundled IBM Plex fonts and no runtime Node dependency) showing post-change telemetry. A standalone static bundle with pre-rendered JSON API files is also available in `site/` (with `site/vercel.json` rewriting `/api/:path*` to `/api/:path*.json`).
 
 ## Sleeping-Cell Detection Method
 
