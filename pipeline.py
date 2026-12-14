@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
+import math
 import multiprocessing as mp
 import os
 import pickle
+import queue
 import time
 import zlib
 from collections import defaultdict
@@ -38,6 +41,8 @@ NUM_WORKERS = 4
 QUEUE_MAXSIZE = 512
 DEFAULT_CHECKPOINT_PATH = "checkpoint.pkl"
 
+logger = logging.getLogger("noc.pipeline")
+
 UTC = timezone.utc
 IST = timezone(timedelta(hours=5, minutes=30))
 FEED_START_DT = datetime(2026, 12, 7, 0, 0, 0, tzinfo=UTC)
@@ -58,6 +63,67 @@ def parse_ist_ts(value: str) -> int:
 def ts_to_slot(ts: int) -> int:
     """Convert UTC epoch seconds to 0-based 5-minute slot index."""
     return (ts - FEED_START_TS) // SLOT_SECONDS
+
+
+def _parse_kpi_row(
+    row: dict,
+    cells: Dict[str, dict],
+    ts_slot_cache: Dict[str, int],
+) -> Tuple[str, int, int, int, Optional[float], int, int, int, int]:
+    """Validate and parse a raw CSV KPI row into a typed tuple.
+
+    Raises ValueError/TypeError/KeyError on missing columns, unknown cell_id,
+    invalid timestamp, or out-of-range numeric values.
+    """
+    if None in row:
+        raise ValueError("Extra unexpected CSV columns")
+    required = (
+        "ts",
+        "cell_id",
+        "ingest_seq",
+        "dl_bytes_total",
+        "prb_util",
+        "rrc_conn",
+        "drop_calls",
+        "call_attempts",
+        "avail_sec",
+    )
+    for key in required:
+        if row.get(key) is None:
+            raise ValueError(f"Missing column {key!r}")
+
+    cid = row["cell_id"].strip()
+    if cid not in cells:
+        raise ValueError(f"Unknown cell_id {cid!r}")
+
+    ts_str = row["ts"].strip()
+    slot_idx = ts_slot_cache.get(ts_str)
+    if slot_idx is None:
+        slot_idx = ts_to_slot(parse_utc_ts(ts_str))
+        if not (0 <= slot_idx < TOTAL_SLOTS):
+            raise ValueError(f"Timestamp outside feed window: {ts_str!r}")
+        ts_slot_cache[ts_str] = slot_idx
+
+    seq = int(row["ingest_seq"])
+    dl = int(row["dl_bytes_total"])
+    if seq < 0 or dl < 0:
+        raise ValueError("Negative sequence or byte counter")
+
+    prb_str = row["prb_util"].strip()
+    prb_raw: Optional[float] = None
+    if prb_str != "":
+        prb_raw = float(prb_str)
+        if not math.isfinite(prb_raw) or prb_raw < 0.0:
+            raise ValueError(f"Invalid prb_util {prb_str!r}")
+
+    rrc = int(row["rrc_conn"])
+    drops = int(row["drop_calls"])
+    attempts = int(row["call_attempts"])
+    avail = int(row["avail_sec"])
+    if rrc < 0 or drops < 0 or attempts < 0 or not (0 <= avail <= SLOT_SECONDS):
+        raise ValueError("KPI counter out of valid bounds")
+
+    return cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail
 
 
 def slot_to_utc_str(slot_idx: int) -> str:
@@ -288,70 +354,149 @@ def _worker_main(
     out_queue: mp.Queue,
 ) -> None:
     """Worker process consuming partitioned KPI rows and finalising slots past 2h lag."""
-    accumulators: Dict[str, _CellAccumulator] = {
-        cid: _CellAccumulator(meta) for cid, meta in assigned_cells.items()
-    }
-    vendor_max_prb: Dict[str, float] = {}
-    rows_processed = 0
-    finalised_slots_count = 0
-    watermark_flushes = 0
+    try:
+        accumulators: Dict[str, _CellAccumulator] = {
+            cid: _CellAccumulator(meta) for cid, meta in assigned_cells.items()
+        }
+        vendor_max_prb: Dict[str, float] = {}
+        rows_processed = 0
+        finalised_slots_count = 0
+        watermark_flushes = 0
 
-    while True:
-        msg = in_queue.get()
-        tag = msg[0]
-        if tag == "ROW":
-            _, cell_id, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = msg
-            rows_processed += 1
-            if prb_raw is not None:
-                vendor = accumulators[cell_id].meta["vendor"]
-                prev_max = vendor_max_prb.get(vendor)
-                if prev_max is None or prb_raw > prev_max:
-                    vendor_max_prb[vendor] = prb_raw
-            accumulators[cell_id].ingest(
-                SlotReading(slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail)
+        while True:
+            msg = in_queue.get()
+            tag = msg[0]
+            if tag == "ROW":
+                _, cell_id, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = msg
+                rows_processed += 1
+                if prb_raw is not None:
+                    vendor = accumulators[cell_id].meta["vendor"]
+                    prev_max = vendor_max_prb.get(vendor)
+                    if prev_max is None or prb_raw > prev_max:
+                        vendor_max_prb[vendor] = prb_raw
+                accumulators[cell_id].ingest(
+                    SlotReading(slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail)
+                )
+            elif tag == "WM":
+                wm_slot = msg[1]
+                watermark_flushes += 1
+                for acc in accumulators.values():
+                    finalised_slots_count += acc.finalise_up_to(wm_slot)
+            elif tag == "EOF":
+                for acc in accumulators.values():
+                    finalised_slots_count += acc.finalise_up_to(None)
+                break
+
+        cell_results: Dict[str, dict] = {}
+        cell_slots: Dict[str, Dict[int, tuple]] = {}
+
+        for cid, acc in accumulators.items():
+            cell_slots[cid] = acc.slot_records
+            cell_results[cid] = {
+                "clean_readings": acc.clean_readings,
+                "duplicates_dropped": acc.duplicates_dropped,
+                "total_bytes": acc.total_bytes,
+                "restarts": acc.restarts,
+                "prb_sum_raw": acc.vendor_prb_sum_raw,
+                "prb_cnt": acc.vendor_prb_cnt,
+                "down_slots": acc.down_slots,
+                "slot_traffic": acc.slot_traffic,
+                "slot_prb_raw": acc.slot_prb_raw,
+                "slot_avail": acc.slot_avail,
+                "slot_rrc": acc.slot_rrc,
+                "slot_drops": acc.slot_drops,
+                "slot_attempts": acc.slot_attempts,
+            }
+
+        out_queue.put(
+            (
+                "OK",
+                {
+                    "worker_id": worker_id,
+                    "rows_processed": rows_processed,
+                    "finalised_slots": finalised_slots_count,
+                    "watermark_flushes": watermark_flushes,
+                    "vendor_max_prb": vendor_max_prb,
+                    "cell_slots": cell_slots,
+                    "cell_results": cell_results,
+                },
             )
-        elif tag == "WM":
-            wm_slot = msg[1]
-            watermark_flushes += 1
-            for acc in accumulators.values():
-                finalised_slots_count += acc.finalise_up_to(wm_slot)
-        elif tag == "EOF":
-            for acc in accumulators.values():
-                finalised_slots_count += acc.finalise_up_to(None)
-            break
+        )
+    except Exception as exc:
+        try:
+            out_queue.put(("ERR", worker_id, f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+        raise
 
-    cell_results: Dict[str, dict] = {}
-    cell_slots: Dict[str, Dict[int, tuple]] = {}
 
-    for cid, acc in accumulators.items():
-        cell_slots[cid] = acc.slot_records
-        cell_results[cid] = {
-            "clean_readings": acc.clean_readings,
-            "duplicates_dropped": acc.duplicates_dropped,
-            "total_bytes": acc.total_bytes,
-            "restarts": acc.restarts,
-            "prb_sum_raw": acc.vendor_prb_sum_raw,
-            "prb_cnt": acc.vendor_prb_cnt,
-            "down_slots": acc.down_slots,
-            "slot_traffic": acc.slot_traffic,
-            "slot_prb_raw": acc.slot_prb_raw,
-            "slot_avail": acc.slot_avail,
-            "slot_rrc": acc.slot_rrc,
-            "slot_drops": acc.slot_drops,
-            "slot_attempts": acc.slot_attempts,
-        }
+def _terminate_workers(workers: List[mp.Process]) -> None:
+    """Terminate and join any remaining live worker processes after a failure."""
+    for w in workers:
+        if w.is_alive():
+            w.terminate()
+    for w in workers:
+        w.join(timeout=2.0)
 
-    out_queue.put(
-        {
-            "worker_id": worker_id,
-            "rows_processed": rows_processed,
-            "finalised_slots": finalised_slots_count,
-            "watermark_flushes": watermark_flushes,
-            "vendor_max_prb": vendor_max_prb,
-            "cell_slots": cell_slots,
-            "cell_results": cell_results,
-        }
-    )
+
+def _check_dead_workers(workers: List[mp.Process], finished_ids: set) -> None:
+    """Raise RuntimeError if any unfinished worker exited abnormally."""
+    for wid, w in enumerate(workers):
+        if wid in finished_ids:
+            continue
+        if not w.is_alive() and w.exitcode not in (0, None):
+            _terminate_workers(workers)
+            raise RuntimeError(
+                f"Worker {wid} ({w.name}) crashed unexpectedly with exit code {w.exitcode}"
+            )
+
+
+def _put_with_worker_guard(
+    q: mp.Queue,
+    item: tuple,
+    workers: List[mp.Process],
+) -> None:
+    """Enqueue item onto bounded queue without deadlocking if a worker dies."""
+    while True:
+        try:
+            q.put(item, timeout=0.5)
+            return
+        except queue.Full:
+            _check_dead_workers(workers, set())
+
+
+def _collect_worker_outputs(
+    out_queue: mp.Queue,
+    workers: List[mp.Process],
+) -> List[dict]:
+    """Collect worker results or fail clearly if any worker crashes."""
+    results: List[dict] = []
+    finished_ids = set()
+    while len(results) < len(workers):
+        try:
+            msg = out_queue.get(timeout=0.5)
+        except queue.Empty:
+            _check_dead_workers(workers, finished_ids)
+            continue
+
+        tag = msg[0]
+        if tag == "ERR":
+            _, wid, err_text = msg
+            _terminate_workers(workers)
+            raise RuntimeError(f"Worker {wid} crashed: {err_text}")
+        if tag == "OK":
+            payload = msg[1]
+            finished_ids.add(payload["worker_id"])
+            results.append(payload)
+
+    for wid, w in enumerate(workers):
+        w.join(timeout=5.0)
+        if w.exitcode not in (0, None):
+            _terminate_workers(workers)
+            raise RuntimeError(
+                f"Worker {wid} ({w.name}) exited with non-zero code {w.exitcode}"
+            )
+    return results
 
 
 def _format_answers_json(answers: dict) -> str:
@@ -771,6 +916,7 @@ def run_pipeline(
     data_dir: str = "given_data",
     answers_path: str = "answers.json",
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
+    worker_fn=_worker_main,
 ) -> dict:
     """Execute initial streaming pipeline, save checkpoint, write answers.json."""
     t0 = time.perf_counter()
@@ -792,7 +938,7 @@ def run_pipeline(
 
     workers = [
         ctx.Process(
-            target=_worker_main,
+            target=worker_fn,
             args=(wid, partitioned_cells[wid], in_queues[wid], out_queue),
             name=f"kpi-worker-{wid}",
         )
@@ -802,56 +948,54 @@ def run_pipeline(
         w.start()
 
     rows_read = 0
+    malformed_rows = 0
     watermark_slot = -1
     max_lag_slots = 0
     late_rows_count = 0
     wm_broadcasts = 0
 
     ts_slot_cache: Dict[str, int] = {}
-    with open(kpi_path, "r", newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            rows_read += 1
-            ts_str = row["ts"]
-            slot_idx = ts_slot_cache.get(ts_str)
-            if slot_idx is None:
-                slot_idx = ts_to_slot(parse_utc_ts(ts_str))
-                ts_slot_cache[ts_str] = slot_idx
-            if slot_idx > watermark_slot:
-                watermark_slot = slot_idx
-                wm_broadcasts += 1
-                for q in in_queues:
-                    q.put(("WM", watermark_slot))
-            else:
-                lag = watermark_slot - slot_idx
-                if lag > 0:
-                    late_rows_count += 1
-                    if lag > max_lag_slots:
-                        max_lag_slots = lag
+    try:
+        with open(kpi_path, "r", newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            for row_num, row in enumerate(reader, start=2):
+                rows_read += 1
+                try:
+                    cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
+                        _parse_kpi_row(row, cells, ts_slot_cache)
+                    )
+                except (ValueError, TypeError, KeyError) as exc:
+                    malformed_rows += 1
+                    logger.warning(
+                        "Skipping malformed row at %s:%d (%s)", kpi_path, row_num, exc
+                    )
+                    continue
 
-            prb_str = row["prb_util"]
-            cid = row["cell_id"]
-            in_queues[partition_for_cell(cid)].put(
-                (
-                    "ROW",
-                    cid,
-                    slot_idx,
-                    int(row["ingest_seq"]),
-                    int(row["dl_bytes_total"]),
-                    float(prb_str) if prb_str != "" else None,
-                    int(row["rrc_conn"]),
-                    int(row["drop_calls"]),
-                    int(row["call_attempts"]),
-                    int(row["avail_sec"]),
+                if slot_idx > watermark_slot:
+                    watermark_slot = slot_idx
+                    wm_broadcasts += 1
+                    for q in in_queues:
+                        _put_with_worker_guard(q, ("WM", watermark_slot), workers)
+                else:
+                    lag = watermark_slot - slot_idx
+                    if lag > 0:
+                        late_rows_count += 1
+                        if lag > max_lag_slots:
+                            max_lag_slots = lag
+
+                _put_with_worker_guard(
+                    in_queues[partition_for_cell(cid)],
+                    ("ROW", cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
+                    workers,
                 )
-            )
 
-    for q in in_queues:
-        q.put(("EOF", None))
+        for q in in_queues:
+            _put_with_worker_guard(q, ("EOF", None), workers)
 
-    worker_outputs = [out_queue.get() for _ in range(NUM_WORKERS)]
-    for w in workers:
-        w.join()
+        worker_outputs = _collect_worker_outputs(out_queue, workers)
+    except Exception:
+        _terminate_workers(workers)
+        raise
 
     global_vendor_max_prb: Dict[str, float] = {}
     cell_slots: Dict[str, Dict[int, tuple]] = {}
@@ -876,6 +1020,7 @@ def run_pipeline(
     base_diag = {
         "mode": "initial_stream",
         "rows_read": rows_read,
+        "malformed_rows": malformed_rows,
         "late_rows_seen": late_rows_count,
         "max_lateness_slots": max_lag_slots,
         "max_lateness_min": max_lag_slots * 5,
@@ -935,6 +1080,7 @@ def run_late_update(
     base_diag: dict = dict(ckpt["base_diag"])
 
     late_rows_read = 0
+    malformed_rows = 0
     gaps_filled = 0
     readings_replaced = 0
     skipped_older_seq = 0
@@ -942,17 +1088,19 @@ def run_late_update(
     ts_slot_cache: Dict[str, int] = {}
 
     with open(late_path, "r", newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
+        for row_num, row in enumerate(csv.DictReader(fh), start=2):
             late_rows_read += 1
-            cid = row["cell_id"]
-            ts_str = row["ts"]
-            slot_idx = ts_slot_cache.get(ts_str)
-            if slot_idx is None:
-                slot_idx = ts_to_slot(parse_utc_ts(ts_str))
-                ts_slot_cache[ts_str] = slot_idx
+            try:
+                cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
+                    _parse_kpi_row(row, cells, ts_slot_cache)
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                malformed_rows += 1
+                logger.warning(
+                    "Skipping malformed row at %s:%d (%s)", late_path, row_num, exc
+                )
+                continue
 
-            prb_str = row["prb_util"]
-            prb_raw = float(prb_str) if prb_str != "" else None
             if prb_raw is not None:
                 v = cells[cid]["vendor"]
                 if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
@@ -960,13 +1108,13 @@ def run_late_update(
 
             candidate = SlotReading(
                 slot_idx=slot_idx,
-                ingest_seq=int(row["ingest_seq"]),
-                dl_bytes_total=int(row["dl_bytes_total"]),
+                ingest_seq=seq,
+                dl_bytes_total=dl,
                 prb_raw=prb_raw,
-                rrc_conn=int(row["rrc_conn"]),
-                drop_calls=int(row["drop_calls"]),
-                call_attempts=int(row["call_attempts"]),
-                avail_sec=int(row["avail_sec"]),
+                rrc_conn=rrc,
+                drop_calls=drops,
+                call_attempts=attempts,
+                avail_sec=avail,
             )
 
             existing_tuple = cell_slots[cid].get(slot_idx)
@@ -1030,6 +1178,7 @@ def run_late_update(
     late_diag = {
         "late_file": late_path,
         "late_rows_read": late_rows_read,
+        "malformed_rows": malformed_rows,
         "gaps_filled": gaps_filled,
         "readings_replaced": readings_replaced,
         "skipped_older_seq": skipped_older_seq,
@@ -1069,7 +1218,7 @@ def print_diagnostics(state: dict) -> None:
         print(
             f"Late rows merged  : {ld['late_rows_read']} read | "
             f"{ld['gaps_filled']} filled gaps, {ld['readings_replaced']} replaced readings, "
-            f"{ld['skipped_older_seq']} older seq ignored"
+            f"{ld['skipped_older_seq']} older seq ignored, {ld.get('malformed_rows', 0)} malformed skipped"
         )
         print(
             f"Cells recomputed  : {ld['affected_cells_recomputed']} / {ld['total_cells']} affected cells"
@@ -1082,7 +1231,7 @@ def print_diagnostics(state: dict) -> None:
         )
         print(f"Post-change PRB   : {diag['post_mean_prb_pct']:.2f}%")
     else:
-        print(f"Rows read (stream): {diag['rows_read']}")
+        print(f"Rows read (stream): {diag['rows_read']} (malformed skipped: {diag.get('malformed_rows', 0)})")
         print(f"Duplicates (R1)   : {diag['duplicates_dropped_r1']} dropped -> A1 = {ans['A1']}")
         print(
             f"Late arrivals (R2): {diag['late_rows_seen']} rows, "

@@ -14,6 +14,7 @@ from pipeline import (
     parse_ist_ts,
     parse_utc_ts,
     run_late_update,
+    run_pipeline,
 )
 from rules import (
     DAY2_START_SLOT,
@@ -30,6 +31,30 @@ from rules import (
     rule_r7_detect_vendor_prb_scales,
     rule_r7_scale_prb,
 )
+
+
+def _crashing_worker(worker_id, assigned_cells, in_queue, out_queue):
+    """Top-level spawnable worker that crashes immediately for failure tests."""
+    if worker_id == 0:
+        raise RuntimeError("simulated worker boom")
+    while True:
+        msg = in_queue.get()
+        if msg[0] == "EOF":
+            break
+    out_queue.put(
+        (
+            "OK",
+            {
+                "worker_id": worker_id,
+                "rows_processed": 0,
+                "finalised_slots": 0,
+                "watermark_flushes": 0,
+                "vendor_max_prb": {},
+                "cell_slots": {},
+                "cell_results": {},
+            },
+        )
+    )
 
 
 class TestRulesAndPipeline(unittest.TestCase):
@@ -320,6 +345,65 @@ class TestRulesAndPipeline(unittest.TestCase):
             self.assertEqual(st2["answers"]["A7"], 1)
             self.assertEqual(st2["diagnostics"]["late_update"]["skipped_older_seq"], 1)
             self.assertEqual(st2["answers"]["A1"], 1)
+
+    def test_malformed_rows_are_logged_counted_and_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "cells.csv"), "w", encoding="utf-8") as fh:
+                fh.write("cell_id,site_id,cluster,vendor,band_mhz,status,decommissioned_at\n")
+                fh.write("S1-1,S1,CL1,ALPHA,700,active,\n")
+            with open(os.path.join(td, "maintenance.csv"), "w", encoding="utf-8") as fh:
+                fh.write("ticket,site_id,activity,start_ist,end_ist\n")
+            with open(os.path.join(td, "kpi_5min.csv"), "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+                fh.write("1,2026-12-07T00:00:00Z,S1-1,1000,10.0,1,0,1,300\n")
+                fh.write("2,BAD_TS,S1-1,2000,10.0,1,0,1,300\n")
+                fh.write("3,2026-12-07T00:05:00Z,UNKNOWN-1,2000,10.0,1,0,1,300\n")
+                fh.write("4,2026-12-07T00:05:00Z,S1-1,not_an_int,10.0,1,0,1,300\n")
+                fh.write("5,2026-12-07T00:05:00Z,S1-1,2500,10.0,1,0,1,300\n")
+
+            ckpt_path = os.path.join(td, "checkpoint.pkl")
+            ans_path = os.path.join(td, "answers.json")
+            with self.assertLogs("noc.pipeline", level="WARNING") as cm:
+                st = run_pipeline(
+                    data_dir=td, answers_path=ans_path, checkpoint_path=ckpt_path
+                )
+            self.assertEqual(st["diagnostics"]["malformed_rows"], 3)
+            self.assertEqual(len(cm.output), 3)
+            self.assertEqual(st["answers"]["A1"], 2)
+
+            late_csv = os.path.join(td, "late.csv")
+            with open(late_csv, "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+                fh.write("6,2026-12-07T00:10:00Z,S1-1,3500,10.0,1,0,1,999\n")  # avail > 300
+                fh.write("7,2026-12-07T00:10:00Z,S1-1,3500,10.0,1,0,1,300\n")
+
+            with self.assertLogs("noc.pipeline", level="WARNING") as cm2:
+                st_late = run_late_update(
+                    late_csv, checkpoint_path=ckpt_path, answers_path=ans_path
+                )
+            self.assertEqual(st_late["diagnostics"]["late_update"]["malformed_rows"], 1)
+            self.assertEqual(len(cm2.output), 1)
+            self.assertEqual(st_late["diagnostics"]["clean_readings"], 3)
+
+    def test_worker_crash_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "cells.csv"), "w", encoding="utf-8") as fh:
+                fh.write("cell_id,site_id,cluster,vendor,band_mhz,status,decommissioned_at\n")
+                fh.write("S1-1,S1,CL1,ALPHA,700,active,\n")
+            with open(os.path.join(td, "maintenance.csv"), "w", encoding="utf-8") as fh:
+                fh.write("ticket,site_id,activity,start_ist,end_ist\n")
+            with open(os.path.join(td, "kpi_5min.csv"), "w", encoding="utf-8") as fh:
+                fh.write("ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n")
+                fh.write("1,2026-12-07T00:00:00Z,S1-1,1000,10.0,1,0,1,300\n")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                run_pipeline(
+                    data_dir=td,
+                    answers_path=os.path.join(td, "answers.json"),
+                    checkpoint_path=os.path.join(td, "checkpoint.pkl"),
+                    worker_fn=_crashing_worker,
+                )
+            self.assertIn("Worker 0", str(ctx.exception))
 
 
 if __name__ == "__main__":
