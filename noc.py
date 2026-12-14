@@ -272,7 +272,7 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         default=os.path.join(BASE_DIR, DEFAULT_CHECKPOINT_PATH),
-        help="Path to checkpoint file (default checkpoint.pkl)",
+        help="Path to SQLite checkpoint file (default checkpoint.db)",
     )
     args = parser.parse_args()
 

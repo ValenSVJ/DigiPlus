@@ -1,20 +1,27 @@
 """Unit tests for domain rules and late-row updates using small made-up data."""
 
 import builtins
+import contextlib
 import json
 import os
-import pickle
+import sqlite3
 import tempfile
 import unittest
 
 from pipeline import (
     _CellAccumulator,
-    _recompute_cell_from_slots,
+    _recompute_cell_in_db,
     load_maintenance,
     parse_ist_ts,
     parse_utc_ts,
     run_late_update,
     run_pipeline,
+)
+from storage import (
+    LazyCellSeriesMap,
+    init_checkpoint_db,
+    write_cells_and_maintenance,
+    write_meta,
 )
 from rules import (
     DAY2_START_SLOT,
@@ -33,7 +40,7 @@ from rules import (
 )
 
 
-def _crashing_worker(worker_id, assigned_cells, in_queue, out_queue):
+def _crashing_worker(worker_id, assigned_cells, in_queue, out_queue, shard_path):
     """Top-level spawnable worker that crashes immediately for failure tests."""
     if worker_id == 0:
         raise RuntimeError("simulated worker boom")
@@ -50,11 +57,34 @@ def _crashing_worker(worker_id, assigned_cells, in_queue, out_queue):
                 "finalised_slots": 0,
                 "watermark_flushes": 0,
                 "vendor_max_prb": {},
-                "cell_slots": {},
-                "cell_results": {},
+                "cell_stats": {},
             },
         )
     )
+
+
+def _create_test_sqlite_checkpoint(
+    ckpt_path, cells, slot_rows, vendor_max_prb, baseline_answers
+):
+    """Helper to seed a minimal SQLite checkpoint DB for unit tests."""
+    conn = init_checkpoint_db(ckpt_path)
+    write_cells_and_maintenance(conn, cells, [])
+    conn.executemany(
+        """
+        INSERT INTO readings (
+            cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
+            rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        """,
+        slot_rows,
+    )
+    for cid in cells:
+        _recompute_cell_in_db(conn, cid, prev_duplicates_dropped=0)
+    write_meta(conn, "vendor_max_prb", vendor_max_prb)
+    write_meta(conn, "baseline_answers", baseline_answers)
+    write_meta(conn, "base_diag", {"mode": "initial_stream"})
+    conn.commit()
+    conn.close()
 
 
 class TestRulesAndPipeline(unittest.TestCase):
@@ -92,9 +122,10 @@ class TestRulesAndPipeline(unittest.TestCase):
         )
         acc.ingest(SlotReading(0, 1, 1000, None, 0, 0, 0, 0))
         acc.ingest(SlotReading(2, 2, 1500, 40.0, 1, 0, 2, 300))
-        acc.finalise_up_to(None)
+        flushed = []
+        acc.finalise_up_to(None, flushed)
         self.assertEqual(acc.down_slots, [0])
-        self.assertIsNone(acc.slot_avail[1])
+        self.assertEqual([row[1] for row in flushed], [0, 2])
         self.assertEqual(acc.vendor_prb_cnt, 1)
         self.assertEqual(acc.vendor_prb_sum_raw, 40.0)
 
@@ -208,38 +239,25 @@ class TestRulesAndPipeline(unittest.TestCase):
                     "decomm_slot": None,
                 }
             }
-            cell_slots = {
-                "S1-1": {
-                    0: (10, 1000, 0.5, 1, 0, 1, 300),
-                    1: (11, 5000, 0.5, 1, 0, 1, 300),
-                }
-            }
-            cell_results = {"S1-1": _recompute_cell_from_slots(cell_slots["S1-1"])}
-            self.assertEqual(cell_results["S1-1"]["total_bytes"], 4000)
+            ckpt_path = os.path.join(td, "checkpoint.db")
+            _create_test_sqlite_checkpoint(
+                ckpt_path,
+                cells,
+                [
+                    ("S1-1", 0, 10, 1000, 0.5, 1, 0, 1, 300),
+                    ("S1-1", 1, 11, 5000, 0.5, 1, 0, 1, 300),
+                ],
+                {"CHARLIE": 0.5},
+                {
+                    "handover_ref": "NOC-8062",
+                    "A1": 2,
+                    "A2": 0.0,
+                    "A3": 0,
+                    "A4": 50.0,
+                    "A5": "",
+                },
+            )
             self.assertTrue(rule_r2_is_slot_finalisable(0, 100))
-
-            ckpt_path = os.path.join(td, "checkpoint.pkl")
-            with open(ckpt_path, "wb") as fh:
-                pickle.dump(
-                    {
-                        "version": 1,
-                        "cells": cells,
-                        "maintenance_windows": [],
-                        "vendor_max_prb": {"CHARLIE": 0.5},
-                        "baseline_answers": {
-                            "handover_ref": "NOC-8062",
-                            "A1": 2,
-                            "A2": 0.0,
-                            "A3": 0,
-                            "A4": 50.0,
-                            "A5": "",
-                        },
-                        "cell_slots": cell_slots,
-                        "cell_results": cell_results,
-                        "base_diag": {"mode": "initial_stream"},
-                    },
-                    fh,
-                )
 
             late_csv = os.path.join(td, "late.csv")
             with open(late_csv, "w", encoding="utf-8") as fh:
@@ -273,7 +291,9 @@ class TestRulesAndPipeline(unittest.TestCase):
             finally:
                 builtins.open = real_open
 
+            self.assertIsInstance(state["cell_series"], LazyCellSeriesMap)
             self.assertEqual(state["cell_series"]["S1-1"]["traffic_mb"][1], 0.003)
+            self.assertEqual(state["diagnostics"]["storage"], "sqlite")
             self.assertEqual(state["diagnostics"]["late_update"]["gaps_filled"], 3)
             self.assertEqual(state["diagnostics"]["late_update"]["readings_replaced"], 1)
             self.assertEqual(state["diagnostics"]["late_update"]["skipped_older_seq"], 1)
@@ -299,30 +319,21 @@ class TestRulesAndPipeline(unittest.TestCase):
                     "decomm_slot": None,
                 }
             }
-            cell_slots = {"S1-1": {0: (10, 1000, 10.0, 1, 0, 1, 300)}}
-            cell_results = {"S1-1": _recompute_cell_from_slots(cell_slots["S1-1"])}
-            ckpt_path = os.path.join(td, "checkpoint.pkl")
-            with open(ckpt_path, "wb") as fh:
-                pickle.dump(
-                    {
-                        "version": 1,
-                        "cells": cells,
-                        "maintenance_windows": [],
-                        "vendor_max_prb": {"ALPHA": 10.0},
-                        "baseline_answers": {
-                            "handover_ref": "NOC-8062",
-                            "A1": 1,
-                            "A2": 0.0,
-                            "A3": 0,
-                            "A4": 10.0,
-                            "A5": "",
-                        },
-                        "cell_slots": cell_slots,
-                        "cell_results": cell_results,
-                        "base_diag": {"mode": "initial_stream"},
-                    },
-                    fh,
-                )
+            ckpt_path = os.path.join(td, "checkpoint.db")
+            _create_test_sqlite_checkpoint(
+                ckpt_path,
+                cells,
+                [("S1-1", 0, 10, 1000, 10.0, 1, 0, 1, 300)],
+                {"ALPHA": 10.0},
+                {
+                    "handover_ref": "NOC-8062",
+                    "A1": 1,
+                    "A2": 0.0,
+                    "A3": 0,
+                    "A4": 10.0,
+                    "A5": "",
+                },
+            )
 
             late1 = os.path.join(td, "late1.csv")
             with open(late1, "w", encoding="utf-8") as fh:
@@ -361,7 +372,7 @@ class TestRulesAndPipeline(unittest.TestCase):
                 fh.write("4,2026-12-07T00:05:00Z,S1-1,not_an_int,10.0,1,0,1,300\n")
                 fh.write("5,2026-12-07T00:05:00Z,S1-1,2500,10.0,1,0,1,300\n")
 
-            ckpt_path = os.path.join(td, "checkpoint.pkl")
+            ckpt_path = os.path.join(td, "checkpoint.db")
             ans_path = os.path.join(td, "answers.json")
             with self.assertLogs("noc.pipeline", level="WARNING") as cm:
                 st = run_pipeline(
@@ -370,6 +381,10 @@ class TestRulesAndPipeline(unittest.TestCase):
             self.assertEqual(st["diagnostics"]["malformed_rows"], 3)
             self.assertEqual(len(cm.output), 3)
             self.assertEqual(st["answers"]["A1"], 2)
+            # Confirm processed readings were persisted into SQLite
+            with contextlib.closing(sqlite3.connect(ckpt_path)) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+            self.assertEqual(cnt, 2)
 
             late_csv = os.path.join(td, "late.csv")
             with open(late_csv, "w", encoding="utf-8") as fh:
@@ -400,10 +415,11 @@ class TestRulesAndPipeline(unittest.TestCase):
                 run_pipeline(
                     data_dir=td,
                     answers_path=os.path.join(td, "answers.json"),
-                    checkpoint_path=os.path.join(td, "checkpoint.pkl"),
+                    checkpoint_path=os.path.join(td, "checkpoint.db"),
                     worker_fn=_crashing_worker,
                 )
-            self.assertIn("Worker 0", str(ctx.exception))
+            self.assertIn("0", str(ctx.exception))
+            self.assertIn("crashed", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":

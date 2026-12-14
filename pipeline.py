@@ -1,4 +1,4 @@
-"""Streaming 4-worker pipeline and incremental late-row checkpointing."""
+"""Streaming 4-worker pipeline with SQLite checkpoint and incremental late updates."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import logging
 import math
 import multiprocessing as mp
 import os
-import pickle
 import queue
+import shutil
 import time
 import zlib
 from collections import defaultdict
@@ -18,7 +18,6 @@ from typing import Dict, List, Optional, Tuple
 
 from rules import (
     BYTES_PER_GB,
-    DAY2_START_SLOT,
     MIN_CONSECUTIVE_DOWN_SLOTS,
     SLOT_SECONDS,
     TOTAL_SLOTS,
@@ -33,13 +32,26 @@ from rules import (
     rule_r5_merge_site_incidents,
     rule_r6_classify_incident,
     rule_r7_detect_vendor_prb_scales,
-    rule_r7_scale_prb,
+)
+from storage import (
+    LazyCellSeriesMap,
+    init_checkpoint_db,
+    init_shard_db,
+    iter_cell_slot_arrays,
+    load_cell_stats_from_db,
+    load_cells_from_db,
+    load_maintenance_from_db,
+    open_db,
+    read_meta,
+    write_cells_and_maintenance,
+    write_meta,
 )
 
 HANDOVER_REF = "NOC-8062"
 NUM_WORKERS = 4
 QUEUE_MAXSIZE = 512
-DEFAULT_CHECKPOINT_PATH = "checkpoint.pkl"
+SHARD_BATCH_SIZE = 1000
+DEFAULT_CHECKPOINT_PATH = "checkpoint.db"
 
 logger = logging.getLogger("noc.pipeline")
 
@@ -70,11 +82,7 @@ def _parse_kpi_row(
     cells: Dict[str, dict],
     ts_slot_cache: Dict[str, int],
 ) -> Tuple[str, int, int, int, Optional[float], int, int, int, int]:
-    """Validate and parse a raw CSV KPI row into a typed tuple.
-
-    Raises ValueError/TypeError/KeyError on missing columns, unknown cell_id,
-    invalid timestamp, or out-of-range numeric values.
-    """
+    """Validate and parse a raw CSV KPI row into a typed tuple."""
     if None in row:
         raise ValueError("Extra unexpected CSV columns")
     required = (
@@ -193,12 +201,11 @@ def load_maintenance(maint_path: str) -> List[dict]:
 
 
 class _CellAccumulator:
-    """Per-cell streaming state inside a worker process."""
+    """Per-cell streaming state keeping only unfinalised slots and counters in RAM."""
 
     __slots__ = (
         "meta",
         "pending",
-        "slot_records",
         "prev_dl_bytes",
         "clean_readings",
         "duplicates_dropped",
@@ -207,18 +214,11 @@ class _CellAccumulator:
         "vendor_prb_sum_raw",
         "vendor_prb_cnt",
         "down_slots",
-        "slot_traffic",
-        "slot_prb_raw",
-        "slot_avail",
-        "slot_rrc",
-        "slot_drops",
-        "slot_attempts",
     )
 
     def __init__(self, meta: dict) -> None:
         self.meta = meta
         self.pending: Dict[int, SlotReading] = {}
-        self.slot_records: Dict[int, tuple] = {}
         self.prev_dl_bytes: Optional[int] = None
         self.clean_readings = 0
         self.duplicates_dropped = 0
@@ -227,12 +227,6 @@ class _CellAccumulator:
         self.vendor_prb_sum_raw = 0.0
         self.vendor_prb_cnt = 0
         self.down_slots: List[int] = []
-        self.slot_traffic: List[Optional[int]] = [None] * TOTAL_SLOTS
-        self.slot_prb_raw: List[Optional[float]] = [None] * TOTAL_SLOTS
-        self.slot_avail: List[Optional[int]] = [None] * TOTAL_SLOTS
-        self.slot_rrc: List[Optional[int]] = [None] * TOTAL_SLOTS
-        self.slot_drops: List[Optional[int]] = [None] * TOTAL_SLOTS
-        self.slot_attempts: List[Optional[int]] = [None] * TOTAL_SLOTS
 
     def ingest(self, reading: SlotReading) -> None:
         existing = self.pending.get(reading.slot_idx)
@@ -241,8 +235,12 @@ class _CellAccumulator:
         if had_dup:
             self.duplicates_dropped += 1
 
-    def finalise_up_to(self, watermark_slot: Optional[int]) -> int:
-        """Finalise buffered slots safely older than the 2-hour window (or all if None)."""
+    def finalise_up_to(
+        self,
+        watermark_slot: Optional[int],
+        out_rows: Optional[List[tuple]] = None,
+    ) -> int:
+        """Finalise buffered slots past 2h lag and append DB tuples to out_rows."""
         if not self.pending:
             return 0
         if watermark_slot is None:
@@ -251,19 +249,11 @@ class _CellAccumulator:
             ready_slots = sorted(
                 s for s in self.pending.keys() if rule_r2_is_slot_finalisable(s, watermark_slot)
             )
+        cid = self.meta["cell_id"]
         finalised = 0
         for s in ready_slots:
             reading = self.pending.pop(s)
             self.clean_readings += 1
-            self.slot_records[s] = (
-                reading.ingest_seq,
-                reading.dl_bytes_total,
-                reading.prb_raw,
-                reading.rrc_conn,
-                reading.drop_calls,
-                reading.call_attempts,
-                reading.avail_sec,
-            )
             traffic, restarted = rule_r3_traffic_bytes(
                 self.prev_dl_bytes, reading.dl_bytes_total
             )
@@ -277,39 +267,50 @@ class _CellAccumulator:
             if rule_r4_is_cell_down(reading.avail_sec):
                 self.down_slots.append(s)
 
-            if 0 <= s < TOTAL_SLOTS:
-                self.slot_traffic[s] = traffic
-                self.slot_prb_raw[s] = reading.prb_raw
-                self.slot_avail[s] = reading.avail_sec
-                self.slot_rrc[s] = reading.rrc_conn
-                self.slot_drops[s] = reading.drop_calls
-                self.slot_attempts[s] = reading.call_attempts
+            if out_rows is not None:
+                out_rows.append(
+                    (
+                        cid,
+                        s,
+                        reading.ingest_seq,
+                        reading.dl_bytes_total,
+                        reading.prb_raw,
+                        reading.rrc_conn,
+                        reading.drop_calls,
+                        reading.call_attempts,
+                        reading.avail_sec,
+                        traffic,
+                    )
+                )
             finalised += 1
         return finalised
 
 
-def _recompute_cell_from_slots(
-    slot_records: Dict[int, tuple],
+def _recompute_cell_in_db(
+    conn,
+    cell_id: str,
     prev_duplicates_dropped: int = 0,
 ) -> dict:
-    """Recompute traffic deltas, PRB raw sums, and slot arrays for one cell in time order."""
+    """Recompute traffic_bytes in SQLite and aggregate cell_stats for one cell."""
+    rows = conn.execute(
+        """
+        SELECT slot_idx, dl_bytes_total, prb_raw, avail_sec
+        FROM readings
+        WHERE cell_id = ?
+        ORDER BY slot_idx
+        """,
+        (cell_id,),
+    ).fetchall()
+
     prev_dl: Optional[int] = None
     clean_readings = 0
     total_bytes = 0
     restarts = 0
     prb_sum_raw = 0.0
     prb_cnt = 0
-    down_slots: List[int] = []
+    updates: List[Tuple[int, str, int]] = []
 
-    slot_traffic: List[Optional[int]] = [None] * TOTAL_SLOTS
-    slot_prb_raw: List[Optional[float]] = [None] * TOTAL_SLOTS
-    slot_avail: List[Optional[int]] = [None] * TOTAL_SLOTS
-    slot_rrc: List[Optional[int]] = [None] * TOTAL_SLOTS
-    slot_drops: List[Optional[int]] = [None] * TOTAL_SLOTS
-    slot_attempts: List[Optional[int]] = [None] * TOTAL_SLOTS
-
-    for s in sorted(slot_records.keys()):
-        _, dl, prb_raw, rrc, drops, attempts, avail = slot_records[s]
+    for s, dl, prb_raw, _avail in rows:
         clean_readings += 1
         traffic, restarted = rule_r3_traffic_bytes(prev_dl, dl)
         prev_dl = dl
@@ -319,17 +320,29 @@ def _recompute_cell_from_slots(
         if prb_raw is not None:
             prb_sum_raw += prb_raw
             prb_cnt += 1
-        if rule_r4_is_cell_down(avail):
-            down_slots.append(s)
+        updates.append((traffic, cell_id, s))
 
-        if 0 <= s < TOTAL_SLOTS:
-            slot_traffic[s] = traffic
-            slot_prb_raw[s] = prb_raw
-            slot_avail[s] = avail
-            slot_rrc[s] = rrc
-            slot_drops[s] = drops
-            slot_attempts[s] = attempts
-
+    conn.executemany(
+        "UPDATE readings SET traffic_bytes = ? WHERE cell_id = ? AND slot_idx = ?",
+        updates,
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO cell_stats (
+            cell_id, clean_readings, duplicates_dropped,
+            total_bytes, restarts, prb_sum_raw, prb_cnt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            cell_id,
+            clean_readings,
+            prev_duplicates_dropped,
+            total_bytes,
+            restarts,
+            prb_sum_raw,
+            prb_cnt,
+        ),
+    )
     return {
         "clean_readings": clean_readings,
         "duplicates_dropped": prev_duplicates_dropped,
@@ -337,14 +350,24 @@ def _recompute_cell_from_slots(
         "restarts": restarts,
         "prb_sum_raw": prb_sum_raw,
         "prb_cnt": prb_cnt,
-        "down_slots": down_slots,
-        "slot_traffic": slot_traffic,
-        "slot_prb_raw": slot_prb_raw,
-        "slot_avail": slot_avail,
-        "slot_rrc": slot_rrc,
-        "slot_drops": slot_drops,
-        "slot_attempts": slot_attempts,
     }
+
+
+def _flush_shard_batch(conn, batch: List[tuple]) -> None:
+    """Flush a batch of finalised slot readings into a worker's SQLite shard."""
+    if not batch:
+        return
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO readings (
+            cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
+            rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        batch,
+    )
+    conn.commit()
+    batch.clear()
 
 
 def _worker_main(
@@ -352,9 +375,12 @@ def _worker_main(
     assigned_cells: Dict[str, dict],
     in_queue: mp.Queue,
     out_queue: mp.Queue,
+    shard_path: str,
 ) -> None:
-    """Worker process consuming partitioned KPI rows and finalising slots past 2h lag."""
+    """Worker process streaming partitioned rows into a SQLite shard after 2h lag."""
+    shard_conn = None
     try:
+        shard_conn = init_shard_db(shard_path)
         accumulators: Dict[str, _CellAccumulator] = {
             cid: _CellAccumulator(meta) for cid, meta in assigned_cells.items()
         }
@@ -362,6 +388,7 @@ def _worker_main(
         rows_processed = 0
         finalised_slots_count = 0
         watermark_flushes = 0
+        batch: List[tuple] = []
 
         while True:
             msg = in_queue.get()
@@ -381,31 +408,27 @@ def _worker_main(
                 wm_slot = msg[1]
                 watermark_flushes += 1
                 for acc in accumulators.values():
-                    finalised_slots_count += acc.finalise_up_to(wm_slot)
+                    finalised_slots_count += acc.finalise_up_to(wm_slot, batch)
+                if len(batch) >= SHARD_BATCH_SIZE:
+                    _flush_shard_batch(shard_conn, batch)
             elif tag == "EOF":
                 for acc in accumulators.values():
-                    finalised_slots_count += acc.finalise_up_to(None)
+                    finalised_slots_count += acc.finalise_up_to(None, batch)
+                _flush_shard_batch(shard_conn, batch)
                 break
 
-        cell_results: Dict[str, dict] = {}
-        cell_slots: Dict[str, Dict[int, tuple]] = {}
+        shard_conn.close()
+        shard_conn = None
 
+        cell_stats: Dict[str, dict] = {}
         for cid, acc in accumulators.items():
-            cell_slots[cid] = acc.slot_records
-            cell_results[cid] = {
+            cell_stats[cid] = {
                 "clean_readings": acc.clean_readings,
                 "duplicates_dropped": acc.duplicates_dropped,
                 "total_bytes": acc.total_bytes,
                 "restarts": acc.restarts,
                 "prb_sum_raw": acc.vendor_prb_sum_raw,
                 "prb_cnt": acc.vendor_prb_cnt,
-                "down_slots": acc.down_slots,
-                "slot_traffic": acc.slot_traffic,
-                "slot_prb_raw": acc.slot_prb_raw,
-                "slot_avail": acc.slot_avail,
-                "slot_rrc": acc.slot_rrc,
-                "slot_drops": acc.slot_drops,
-                "slot_attempts": acc.slot_attempts,
             }
 
         out_queue.put(
@@ -417,12 +440,16 @@ def _worker_main(
                     "finalised_slots": finalised_slots_count,
                     "watermark_flushes": watermark_flushes,
                     "vendor_max_prb": vendor_max_prb,
-                    "cell_slots": cell_slots,
-                    "cell_results": cell_results,
+                    "cell_stats": cell_stats,
                 },
             )
         )
-    except Exception as exc:
+    except BaseException as exc:
+        if shard_conn is not None:
+            try:
+                shard_conn.close()
+            except Exception:
+                pass
         try:
             out_queue.put(("ERR", worker_id, f"{type(exc).__name__}: {exc}"))
         except Exception:
@@ -431,7 +458,7 @@ def _worker_main(
 
 
 def _terminate_workers(workers: List[mp.Process]) -> None:
-    """Terminate and join any remaining live worker processes after a failure."""
+    """Terminate and join any remaining live worker processes."""
     for w in workers:
         if w.is_alive():
             w.terminate()
@@ -439,15 +466,12 @@ def _terminate_workers(workers: List[mp.Process]) -> None:
         w.join(timeout=2.0)
 
 
-def _check_dead_workers(workers: List[mp.Process], finished_ids: set) -> None:
-    """Raise RuntimeError if any unfinished worker exited abnormally."""
-    for wid, w in enumerate(workers):
-        if wid in finished_ids:
-            continue
-        if not w.is_alive() and w.exitcode not in (0, None):
-            _terminate_workers(workers)
+def _ensure_workers_alive(workers: List[mp.Process]) -> None:
+    """Raise a clear RuntimeError if any worker has crashed."""
+    for w in workers:
+        if not w.is_alive() and w.exitcode not in (None, 0):
             raise RuntimeError(
-                f"Worker {wid} ({w.name}) crashed unexpectedly with exit code {w.exitcode}"
+                f"Worker {w.name} crashed unexpectedly (exitcode={w.exitcode})"
             )
 
 
@@ -456,46 +480,42 @@ def _put_with_worker_guard(
     item: tuple,
     workers: List[mp.Process],
 ) -> None:
-    """Enqueue item onto bounded queue without deadlocking if a worker dies."""
+    """Put item on a bounded queue without hanging if a worker crashes."""
     while True:
+        _ensure_workers_alive(workers)
         try:
-            q.put(item, timeout=0.5)
+            q.put(item, timeout=0.25)
             return
         except queue.Full:
-            _check_dead_workers(workers, set())
+            continue
 
 
 def _collect_worker_outputs(
     out_queue: mp.Queue,
     workers: List[mp.Process],
 ) -> List[dict]:
-    """Collect worker results or fail clearly if any worker crashes."""
+    """Collect results from all workers, failing fast if any worker crashes."""
     results: List[dict] = []
-    finished_ids = set()
-    while len(results) < len(workers):
+    expected = len(workers)
+    while len(results) < expected:
         try:
-            msg = out_queue.get(timeout=0.5)
+            msg = out_queue.get(timeout=0.25)
         except queue.Empty:
-            _check_dead_workers(workers, finished_ids)
+            _ensure_workers_alive(workers)
+            dead_done = [
+                w for w in workers if not w.is_alive() and w.exitcode == 0
+            ]
+            if len(dead_done) == expected and out_queue.empty():
+                raise RuntimeError("Workers exited without returning results")
             continue
 
         tag = msg[0]
         if tag == "ERR":
-            _, wid, err_text = msg
+            _, wid, err_msg = msg
             _terminate_workers(workers)
-            raise RuntimeError(f"Worker {wid} crashed: {err_text}")
+            raise RuntimeError(f"Worker {wid} crashed: {err_msg}")
         if tag == "OK":
-            payload = msg[1]
-            finished_ids.add(payload["worker_id"])
-            results.append(payload)
-
-    for wid, w in enumerate(workers):
-        w.join(timeout=5.0)
-        if w.exitcode not in (0, None):
-            _terminate_workers(workers)
-            raise RuntimeError(
-                f"Worker {wid} ({w.name}) exited with non-zero code {w.exitcode}"
-            )
+            results.append(msg[1])
     return results
 
 
@@ -546,10 +566,12 @@ def _build_cell_timeline_states(
     return states
 
 
-def _assemble_console_state(
+def _assemble_console_state_from_db(
+    conn,
+    checkpoint_path: str,
     cells: Dict[str, dict],
     maint_windows: List[dict],
-    cell_results: Dict[str, dict],
+    cell_stats: Dict[str, dict],
     global_vendor_max_prb: Dict[str, float],
     min_down_slots: int,
     elapsed_sec: float,
@@ -557,7 +579,7 @@ def _assemble_console_state(
     baseline_answers: Optional[dict] = None,
     late_diag: Optional[dict] = None,
 ) -> dict:
-    """Compute aggregates, incidents (R5/R6), sleeping cells, and UI payloads."""
+    """Compute aggregates, incidents (R5/R6), sleeping cells, and timeline from SQLite."""
     maint_by_site: Dict[str, List[dict]] = defaultdict(list)
     for win in maint_windows:
         maint_by_site[win["site_id"]].append(win)
@@ -572,32 +594,46 @@ def _assemble_console_state(
     prb_cnt = 0
     vendor_prb_agg: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0])
 
-    all_cell_runs: List[Tuple[str, str, int, int]] = []
-    raw_sleeping_runs: List[dict] = []
-
     for cid, meta in cells.items():
-        cres = cell_results[cid]
+        cstat = cell_stats[cid]
         v = meta["vendor"]
         scale = vendor_scales.get(v, 1.0)
-        clean_readings += cres["clean_readings"]
-        total_duplicates += cres["duplicates_dropped"]
-        total_bytes += cres["total_bytes"]
-        total_restarts += cres["restarts"]
-        scaled_sum = cres["prb_sum_raw"] * scale
+        clean_readings += cstat["clean_readings"]
+        total_duplicates += cstat["duplicates_dropped"]
+        total_bytes += cstat["total_bytes"]
+        total_restarts += cstat["restarts"]
+        scaled_sum = cstat["prb_sum_raw"] * scale
         prb_sum_pct += scaled_sum
-        prb_cnt += cres["prb_cnt"]
+        prb_cnt += cstat["prb_cnt"]
         vendor_prb_agg[v][0] += scaled_sum
-        vendor_prb_agg[v][1] += cres["prb_cnt"]
+        vendor_prb_agg[v][1] += cstat["prb_cnt"]
 
-        down_runs = rule_r5_cell_down_runs(cres["down_slots"], min_consecutive=min_down_slots)
+    post_total_gb = round(total_bytes / BYTES_PER_GB, 2)
+    post_mean_prb = round(prb_sum_pct / prb_cnt, 2) if prb_cnt else 0.0
+
+    # Query only down slots (avail_sec == 0) for R5
+    down_by_cell: Dict[str, List[int]] = defaultdict(list)
+    for cid, s in conn.execute(
+        "SELECT cell_id, slot_idx FROM readings WHERE avail_sec = 0 ORDER BY cell_id, slot_idx"
+    ):
+        down_by_cell[cid].append(s)
+
+    all_cell_runs: List[Tuple[str, str, int, int]] = []
+    for cid, meta in cells.items():
+        down_runs = rule_r5_cell_down_runs(
+            down_by_cell.get(cid, []), min_consecutive=min_down_slots
+        )
         for start_s, end_s in down_runs:
             all_cell_runs.append((meta["site_id"], cid, start_s, end_s))
 
+    # Stream readings one cell at a time from SQLite for sleeping detection & timeline states
+    raw_sleeping_runs: List[dict] = []
+    avail_arrays_by_cell: Dict[str, List[Optional[int]]] = {}
+    for cid, slot_traffic, slot_avail, slot_rrc in iter_cell_slot_arrays(conn):
+        meta = cells[cid]
+        avail_arrays_by_cell[cid] = slot_avail
         sleep_hits = detect_cell_sleeping_runs(
-            cres["slot_traffic"],
-            cres["slot_avail"],
-            cres["slot_rrc"],
-            meta["decomm_slot"],
+            slot_traffic, slot_avail, slot_rrc, meta["decomm_slot"]
         )
         for hit in sleep_hits:
             raw_sleeping_runs.append(
@@ -610,9 +646,6 @@ def _assemble_console_state(
                     **hit,
                 }
             )
-
-    post_total_gb = round(total_bytes / BYTES_PER_GB, 2)
-    post_mean_prb = round(prb_sum_pct / prb_cnt, 2) if prb_cnt else 0.0
 
     # R5 & R6: Merge site incidents and classify planned vs unplanned
     merged_site_incidents = rule_r5_merge_site_incidents(all_cell_runs)
@@ -764,26 +797,27 @@ def _assemble_console_state(
 
     cell_summaries: List[dict] = []
     timeline_rows: List[dict] = []
-    cell_series: Dict[str, dict] = {}
+    empty_avail: List[Optional[int]] = [None] * TOTAL_SLOTS
 
     for cid in sorted(cells.keys(), key=lambda c: (cells[c]["site_id"], c)):
         meta = cells[cid]
-        cres = cell_results[cid]
+        cstat = cell_stats[cid]
         scale = vendor_scales.get(meta["vendor"], 1.0)
         mean_prb = (
-            round((cres["prb_sum_raw"] * scale) / cres["prb_cnt"], 2)
-            if cres["prb_cnt"]
+            round((cstat["prb_sum_raw"] * scale) / cstat["prb_cnt"], 2)
+            if cstat["prb_cnt"]
             else 0.0
         )
-        traf_gb = round(cres["total_bytes"] / BYTES_PER_GB, 2)
+        traf_gb = round(cstat["total_bytes"] / BYTES_PER_GB, 2)
         is_sleeping = cid in sleep_windows_by_cell
         has_incident = cell_incident_counts[cid] > 0
         has_unplanned = cell_unplanned_counts[cid] > 0
         is_decomm = meta["decomm_slot"] is not None
         is_problem = is_sleeping or has_incident
 
+        slot_avail = avail_arrays_by_cell.pop(cid, empty_avail)
         states = _build_cell_timeline_states(
-            meta, cres["slot_avail"], sleep_windows_by_cell.get(cid, [])
+            meta, slot_avail, sleep_windows_by_cell.get(cid, [])
         )
         maint_slots = [
             [max(0, w["start_slot"]), min(TOTAL_SLOTS, w["end_slot"]), w["ticket"]]
@@ -827,21 +861,6 @@ def _assemble_console_state(
             }
         )
 
-        cell_series[cid] = {
-            "traffic_mb": [
-                round(v / 1_000_000, 3) if v is not None else None
-                for v in cres["slot_traffic"]
-            ],
-            "prb": [
-                round(rule_r7_scale_prb(v, scale), 2) if v is not None else None
-                for v in cres["slot_prb_raw"]
-            ],
-            "avail_sec": cres["slot_avail"],
-            "rrc_conn": cres["slot_rrc"],
-            "drop_calls": cres["slot_drops"],
-            "call_attempts": cres["slot_attempts"],
-        }
-
     vendor_diag = {}
     for v in sorted(global_vendor_max_prb.keys()):
         v_sum, v_cnt = vendor_prb_agg[v]
@@ -866,6 +885,7 @@ def _assemble_console_state(
         "sleeping_cells_count": len(sleeping_cell_ids),
         "decommissioned_cells": sum(1 for c in cells.values() if c["decomm_slot"] is not None),
         "vendor_prb": vendor_diag,
+        "storage": "sqlite",
     }
     if late_diag is not None:
         diagnostics["late_update"] = late_diag
@@ -879,37 +899,8 @@ def _assemble_console_state(
         "incidents": incidents,
         "sleeping_suspects": sleeping_suspects,
         "timeline": timeline_rows,
-        "cell_series": cell_series,
+        "cell_series": LazyCellSeriesMap(checkpoint_path, cells, vendor_scales),
     }
-
-
-def save_checkpoint(
-    checkpoint_path: str,
-    cells: Dict[str, dict],
-    maint_windows: List[dict],
-    vendor_max_prb: Dict[str, float],
-    baseline_answers: dict,
-    cell_slots: Dict[str, Dict[int, tuple]],
-    cell_results: Dict[str, dict],
-    base_diag: dict,
-) -> None:
-    """Persist per-cell/slot checkpoint so late arrivals never re-read kpi_5min.csv."""
-    payload = {
-        "version": 1,
-        "cells": cells,
-        "maintenance_windows": maint_windows,
-        "vendor_max_prb": vendor_max_prb,
-        "baseline_answers": baseline_answers,
-        "cell_slots": cell_slots,
-        "cell_results": cell_results,
-        "base_diag": base_diag,
-    }
-    tmp_path = f"{checkpoint_path}.tmp"
-    with open(tmp_path, "wb") as fh:
-        pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, checkpoint_path)
 
 
 def run_pipeline(
@@ -918,7 +909,7 @@ def run_pipeline(
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
     worker_fn=_worker_main,
 ) -> dict:
-    """Execute initial streaming pipeline, save checkpoint, write answers.json."""
+    """Execute initial streaming pipeline, write SQLite checkpoint, write answers.json."""
     t0 = time.perf_counter()
 
     cells_path = os.path.join(data_dir, "cells.csv")
@@ -932,6 +923,7 @@ def run_pipeline(
     for cid, meta in cells.items():
         partitioned_cells[partition_for_cell(cid)][cid] = meta
 
+    shard_paths = [f"{checkpoint_path}.shard-{wid}.db" for wid in range(NUM_WORKERS)]
     ctx = mp.get_context("spawn")
     in_queues = [ctx.Queue(maxsize=QUEUE_MAXSIZE) for _ in range(NUM_WORKERS)]
     out_queue = ctx.Queue()
@@ -939,7 +931,7 @@ def run_pipeline(
     workers = [
         ctx.Process(
             target=worker_fn,
-            args=(wid, partitioned_cells[wid], in_queues[wid], out_queue),
+            args=(wid, partitioned_cells[wid], in_queues[wid], out_queue, shard_paths[wid]),
             name=f"kpi-worker-{wid}",
         )
         for wid in range(NUM_WORKERS)
@@ -993,13 +985,17 @@ def run_pipeline(
             _put_with_worker_guard(q, ("EOF", None), workers)
 
         worker_outputs = _collect_worker_outputs(out_queue, workers)
+        for w in workers:
+            w.join()
     except Exception:
         _terminate_workers(workers)
+        for sp in shard_paths:
+            if os.path.exists(sp):
+                os.remove(sp)
         raise
 
     global_vendor_max_prb: Dict[str, float] = {}
-    cell_slots: Dict[str, Dict[int, tuple]] = {}
-    cell_results: Dict[str, dict] = {}
+    cell_stats: Dict[str, dict] = {}
     worker_stats: List[dict] = []
 
     for wout in sorted(worker_outputs, key=lambda x: x["worker_id"]):
@@ -1014,8 +1010,7 @@ def run_pipeline(
         for v, vmax in wout["vendor_max_prb"].items():
             if v not in global_vendor_max_prb or vmax > global_vendor_max_prb[v]:
                 global_vendor_max_prb[v] = vmax
-        cell_slots.update(wout["cell_slots"])
-        cell_results.update(wout["cell_results"])
+        cell_stats.update(wout["cell_stats"])
 
     base_diag = {
         "mode": "initial_stream",
@@ -1028,27 +1023,58 @@ def run_pipeline(
         "workers": worker_stats,
     }
 
-    # Initial pass preserves pre-change baseline A1..A5 (R5 = 2 consecutive slots)
-    state = _assemble_console_state(
-        cells=cells,
-        maint_windows=maint_windows,
-        cell_results=cell_results,
-        global_vendor_max_prb=global_vendor_max_prb,
-        min_down_slots=2,
-        elapsed_sec=time.perf_counter() - t0,
-        base_diag=base_diag,
-    )
+    tmp_db = f"{checkpoint_path}.tmp"
+    conn = init_checkpoint_db(tmp_db)
+    try:
+        write_cells_and_maintenance(conn, cells, maint_windows)
+        conn.executemany(
+            """
+            INSERT INTO cell_stats (
+                cell_id, clean_readings, duplicates_dropped,
+                total_bytes, restarts, prb_sum_raw, prb_cnt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    cid,
+                    cs["clean_readings"],
+                    cs["duplicates_dropped"],
+                    cs["total_bytes"],
+                    cs["restarts"],
+                    cs["prb_sum_raw"],
+                    cs["prb_cnt"],
+                )
+                for cid, cs in cell_stats.items()
+            ],
+        )
+        conn.commit()
 
-    save_checkpoint(
-        checkpoint_path=checkpoint_path,
-        cells=cells,
-        maint_windows=maint_windows,
-        vendor_max_prb=global_vendor_max_prb,
-        baseline_answers=state["answers"],
-        cell_slots=cell_slots,
-        cell_results=cell_results,
-        base_diag=base_diag,
-    )
+        for sp in shard_paths:
+            conn.execute("ATTACH DATABASE ? AS shard", (sp,))
+            conn.execute("INSERT INTO readings SELECT * FROM shard.readings")
+            conn.commit()
+            conn.execute("DETACH DATABASE shard")
+            os.remove(sp)
+
+        state = _assemble_console_state_from_db(
+            conn=conn,
+            checkpoint_path=checkpoint_path,
+            cells=cells,
+            maint_windows=maint_windows,
+            cell_stats=cell_stats,
+            global_vendor_max_prb=global_vendor_max_prb,
+            min_down_slots=2,
+            elapsed_sec=time.perf_counter() - t0,
+            base_diag=base_diag,
+        )
+        write_meta(conn, "vendor_max_prb", global_vendor_max_prb)
+        write_meta(conn, "baseline_answers", state["answers"])
+        write_meta(conn, "base_diag", base_diag)
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(tmp_db, checkpoint_path)
 
     with open(answers_path, "w", encoding="utf-8") as fh:
         fh.write(_format_answers_json(state["answers"]))
@@ -1061,142 +1087,150 @@ def run_late_update(
     checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
     answers_path: str = "answers.json",
 ) -> dict:
-    """Load checkpoint, apply late rows (despite R2, obeying R1), recompute only affected cells, apply 3-slot R5."""
+    """Load SQLite checkpoint, apply late rows, recompute only affected cells, apply 3-slot R5."""
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(
             f"Checkpoint not found at {checkpoint_path}. Run initial pass once first to build it."
         )
 
     t0 = time.perf_counter()
-    with open(checkpoint_path, "rb") as fh:
-        ckpt = pickle.load(fh)
+    tmp_db = f"{checkpoint_path}.tmp"
+    shutil.copy2(checkpoint_path, tmp_db)
+    conn = open_db(tmp_db)
 
-    cells: Dict[str, dict] = ckpt["cells"]
-    maint_windows: List[dict] = ckpt["maintenance_windows"]
-    vendor_max_prb: Dict[str, float] = dict(ckpt["vendor_max_prb"])
-    baseline_answers: dict = dict(ckpt["baseline_answers"])
-    cell_slots: Dict[str, Dict[int, tuple]] = ckpt["cell_slots"]
-    cell_results: Dict[str, dict] = ckpt["cell_results"]
-    base_diag: dict = dict(ckpt["base_diag"])
+    try:
+        cells = load_cells_from_db(conn)
+        maint_windows = load_maintenance_from_db(conn)
+        cell_stats = load_cell_stats_from_db(conn)
+        vendor_max_prb: Dict[str, float] = read_meta(conn, "vendor_max_prb")
+        baseline_answers: dict = read_meta(conn, "baseline_answers")
+        base_diag: dict = read_meta(conn, "base_diag")
 
-    late_rows_read = 0
-    malformed_rows = 0
-    gaps_filled = 0
-    readings_replaced = 0
-    skipped_older_seq = 0
-    affected_cells = set()
-    ts_slot_cache: Dict[str, int] = {}
+        late_rows_read = 0
+        malformed_rows = 0
+        gaps_filled = 0
+        readings_replaced = 0
+        skipped_older_seq = 0
+        affected_cells = set()
+        ts_slot_cache: Dict[str, int] = {}
 
-    with open(late_path, "r", newline="", encoding="utf-8") as fh:
-        for row_num, row in enumerate(csv.DictReader(fh), start=2):
-            late_rows_read += 1
-            try:
-                cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
-                    _parse_kpi_row(row, cells, ts_slot_cache)
-                )
-            except (ValueError, TypeError, KeyError) as exc:
-                malformed_rows += 1
-                logger.warning(
-                    "Skipping malformed row at %s:%d (%s)", late_path, row_num, exc
-                )
-                continue
-
-            if prb_raw is not None:
-                v = cells[cid]["vendor"]
-                if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
-                    vendor_max_prb[v] = prb_raw
-
-            candidate = SlotReading(
-                slot_idx=slot_idx,
-                ingest_seq=seq,
-                dl_bytes_total=dl,
-                prb_raw=prb_raw,
-                rrc_conn=rrc,
-                drop_calls=drops,
-                call_attempts=attempts,
-                avail_sec=avail,
-            )
-
-            existing_tuple = cell_slots[cid].get(slot_idx)
-            if existing_tuple is None:
-                cell_slots[cid][slot_idx] = (
-                    candidate.ingest_seq,
-                    candidate.dl_bytes_total,
-                    candidate.prb_raw,
-                    candidate.rrc_conn,
-                    candidate.drop_calls,
-                    candidate.call_attempts,
-                    candidate.avail_sec,
-                )
-                gaps_filled += 1
-                affected_cells.add(cid)
-            else:
-                existing = SlotReading(
-                    slot_idx=slot_idx,
-                    ingest_seq=existing_tuple[0],
-                    dl_bytes_total=existing_tuple[1],
-                    prb_raw=existing_tuple[2],
-                    rrc_conn=existing_tuple[3],
-                    drop_calls=existing_tuple[4],
-                    call_attempts=existing_tuple[5],
-                    avail_sec=existing_tuple[6],
-                )
-                winner, _ = rule_r1_deduplicate(existing, candidate)
-                if winner is candidate:
-                    cell_slots[cid][slot_idx] = (
-                        candidate.ingest_seq,
-                        candidate.dl_bytes_total,
-                        candidate.prb_raw,
-                        candidate.rrc_conn,
-                        candidate.drop_calls,
-                        candidate.call_attempts,
-                        candidate.avail_sec,
+        with open(late_path, "r", newline="", encoding="utf-8") as fh:
+            for row_num, row in enumerate(csv.DictReader(fh), start=2):
+                late_rows_read += 1
+                try:
+                    cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail = (
+                        _parse_kpi_row(row, cells, ts_slot_cache)
                     )
-                    readings_replaced += 1
+                except (ValueError, TypeError, KeyError) as exc:
+                    malformed_rows += 1
+                    logger.warning(
+                        "Skipping malformed row at %s:%d (%s)", late_path, row_num, exc
+                    )
+                    continue
+
+                if prb_raw is not None:
+                    v = cells[cid]["vendor"]
+                    if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
+                        vendor_max_prb[v] = prb_raw
+
+                candidate = SlotReading(
+                    slot_idx=slot_idx,
+                    ingest_seq=seq,
+                    dl_bytes_total=dl,
+                    prb_raw=prb_raw,
+                    rrc_conn=rrc,
+                    drop_calls=drops,
+                    call_attempts=attempts,
+                    avail_sec=avail,
+                )
+
+                existing_row = conn.execute(
+                    """
+                    SELECT ingest_seq, dl_bytes_total, prb_raw,
+                           rrc_conn, drop_calls, call_attempts, avail_sec
+                    FROM readings
+                    WHERE cell_id = ? AND slot_idx = ?
+                    """,
+                    (cid, slot_idx),
+                ).fetchone()
+
+                if existing_row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO readings (
+                            cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
+                            rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
+                    )
+                    gaps_filled += 1
                     affected_cells.add(cid)
                 else:
-                    skipped_older_seq += 1
+                    existing = SlotReading(
+                        slot_idx=slot_idx,
+                        ingest_seq=existing_row[0],
+                        dl_bytes_total=existing_row[1],
+                        prb_raw=existing_row[2],
+                        rrc_conn=existing_row[3],
+                        drop_calls=existing_row[4],
+                        call_attempts=existing_row[5],
+                        avail_sec=existing_row[6],
+                    )
+                    winner, _ = rule_r1_deduplicate(existing, candidate)
+                    if winner is candidate:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO readings (
+                                cell_id, slot_idx, ingest_seq, dl_bytes_total, prb_raw,
+                                rrc_conn, drop_calls, call_attempts, avail_sec, traffic_bytes
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                            """,
+                            (cid, slot_idx, seq, dl, prb_raw, rrc, drops, attempts, avail),
+                        )
+                        readings_replaced += 1
+                        affected_cells.add(cid)
+                    else:
+                        skipped_older_seq += 1
 
-    # Recompute traffic & KPIs ONLY for affected cells
-    for cid in sorted(affected_cells):
-        prev_dups = cell_results[cid]["duplicates_dropped"]
-        cell_results[cid] = _recompute_cell_from_slots(
-            cell_slots[cid], prev_duplicates_dropped=prev_dups
+        # Recompute traffic & KPIs ONLY for affected cells
+        for cid in sorted(affected_cells):
+            prev_dups = cell_stats[cid]["duplicates_dropped"]
+            cell_stats[cid] = _recompute_cell_in_db(
+                conn, cid, prev_duplicates_dropped=prev_dups
+            )
+
+        write_meta(conn, "vendor_max_prb", vendor_max_prb)
+        conn.commit()
+
+        late_diag = {
+            "late_file": late_path,
+            "late_rows_read": late_rows_read,
+            "malformed_rows": malformed_rows,
+            "gaps_filled": gaps_filled,
+            "readings_replaced": readings_replaced,
+            "skipped_older_seq": skipped_older_seq,
+            "affected_cells_recomputed": len(affected_cells),
+            "total_cells": len(cells),
+        }
+
+        state = _assemble_console_state_from_db(
+            conn=conn,
+            checkpoint_path=checkpoint_path,
+            cells=cells,
+            maint_windows=maint_windows,
+            cell_stats=cell_stats,
+            global_vendor_max_prb=vendor_max_prb,
+            min_down_slots=MIN_CONSECUTIVE_DOWN_SLOTS,
+            elapsed_sec=time.perf_counter() - t0,
+            base_diag={**base_diag, "mode": "checkpoint_plus_late"},
+            baseline_answers=baseline_answers,
+            late_diag=late_diag,
         )
+    finally:
+        conn.close()
 
-    save_checkpoint(
-        checkpoint_path=checkpoint_path,
-        cells=cells,
-        maint_windows=maint_windows,
-        vendor_max_prb=vendor_max_prb,
-        baseline_answers=baseline_answers,
-        cell_slots=cell_slots,
-        cell_results=cell_results,
-        base_diag=base_diag,
-    )
-
-    late_diag = {
-        "late_file": late_path,
-        "late_rows_read": late_rows_read,
-        "malformed_rows": malformed_rows,
-        "gaps_filled": gaps_filled,
-        "readings_replaced": readings_replaced,
-        "skipped_older_seq": skipped_older_seq,
-        "affected_cells_recomputed": len(affected_cells),
-        "total_cells": len(cells),
-    }
-
-    state = _assemble_console_state(
-        cells=cells,
-        maint_windows=maint_windows,
-        cell_results=cell_results,
-        global_vendor_max_prb=vendor_max_prb,
-        min_down_slots=MIN_CONSECUTIVE_DOWN_SLOTS,
-        elapsed_sec=time.perf_counter() - t0,
-        base_diag={**base_diag, "mode": "checkpoint_plus_late"},
-        baseline_answers=baseline_answers,
-        late_diag=late_diag,
-    )
+    os.replace(tmp_db, checkpoint_path)
 
     with open(answers_path, "w", encoding="utf-8") as fh:
         fh.write(_format_answers_json(state["answers"]))
@@ -1211,7 +1245,7 @@ def print_diagnostics(state: dict) -> None:
     print("=== Night Shift Handover Pipeline Diagnostics ===")
     print(f"Handover Ref      : {ans['handover_ref']}")
     print(f"Mode              : {diag.get('mode', 'initial_stream')}")
-    print(f"Elapsed           : {diag['elapsed_sec']:.2f}s")
+    print(f"Elapsed           : {diag['elapsed_sec']:.2f}s (storage={diag.get('storage', 'sqlite')})")
     if "late_update" in diag:
         ld = diag["late_update"]
         print(f"Late file         : {ld['late_file']} (checkpoint loaded; kpi_5min.csv NOT opened)")
