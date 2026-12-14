@@ -1,0 +1,5 @@
+given_data/
+*.csv
+__pycache__/
+*.py[cod]
+*.log
