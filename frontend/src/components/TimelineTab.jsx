@@ -4,8 +4,9 @@ import {
   STATE_LABELS,
   TOTAL_SLOTS,
   cssVar,
-  formatSlotShort,
+  formatSlotClockOnly,
   formatSlotTime,
+  getFeedDateSpans,
 } from "../utils/time";
 
 const ROW_H = 22;
@@ -85,7 +86,8 @@ export default function TimelineTab({
     if (!canvas || filteredRows.length === 0) return;
 
     const width = canvasW;
-    const height = 40;
+    const height = 56;
+    const rowMidY = 28;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -97,27 +99,122 @@ export default function TimelineTab({
     ctx.clearRect(0, 0, width, height);
 
     const textColor = cssVar("--text-muted");
+    const softColor = cssVar("--text-soft");
     const strongColor = cssVar("--tl-divider");
     const gridColor = cssVar("--border");
 
-    ctx.font = '13px "IBM Plex Mono", ui-monospace, monospace';
-    ctx.textBaseline = "middle";
+    // Horizontal divider separating date row (top) and time row (bottom)
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, rowMidY + 0.5);
+    ctx.lineTo(width, rowMidY + 0.5);
+    ctx.stroke();
 
-    // Use 12-hour label steps when narrower (e.g. 125% zoom) so 13px labels never collide
-    const step = width >= 920 ? 72 : 144;
-    for (let s = 0; s <= TOTAL_SLOTS; s += step) {
-      const x = Math.min(width - 1, Math.round(s * slotW));
+    // --- Top row (y = 0..28): date spans + Day 2 label beside its divider ---
+    const dateSpans = getFeedDateSpans(tz);
+    const day2X = Math.round(DAY2_SLOT * slotW);
+    const day2Label = "Day 2";
+    ctx.font = '700 13px "IBM Plex Mono", ui-monospace, monospace';
+    ctx.textBaseline = "middle";
+    const day2W = ctx.measureText(day2Label).width;
+    const day2Start = day2X + 6;
+    const day2End = day2Start + day2W;
+    const drawDay2 = day2End <= width - 4;
+
+    // Date span vertical midnight separators in top row
+    for (const span of dateSpans) {
+      if (span.startSlot > 0) {
+        const sx = Math.round(span.startSlot * slotW);
+        ctx.strokeStyle = gridColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(sx + 0.5, 0);
+        ctx.lineTo(sx + 0.5, rowMidY);
+        ctx.stroke();
+      }
+    }
+
+    // Draw "Day 2" beside its divider in top row
+    if (drawDay2) {
+      ctx.fillStyle = strongColor;
+      ctx.fillText(day2Label, day2Start, rowMidY / 2);
+    }
+
+    // Draw each date span label only if it fits cleanly without overlapping "Day 2" or clipping
+    ctx.font = '600 13px "IBM Plex Mono", ui-monospace, monospace';
+    ctx.fillStyle = textColor;
+    for (const span of dateSpans) {
+      const x0 = Math.round(span.startSlot * slotW);
+      const x1 = Math.round(span.endSlot * slotW);
+      const labelW = ctx.measureText(span.label).width;
+      let lx = x0 + 6;
+      if (drawDay2 && lx < day2End + 10 && lx + labelW > day2Start - 6) {
+        lx = day2End + 12;
+      }
+      if (lx + labelW <= x1 - 4 && lx + labelW <= width - 4) {
+        ctx.fillText(span.label, lx, rowMidY / 2);
+      }
+    }
+
+    // --- Bottom row (y = 28..56): time labels aligned to 6-hour gridlines, skipping alternate if tight ---
+    ctx.font = '400 13px "IBM Plex Mono", ui-monospace, monospace';
+    const baseTicks = [];
+    for (let s = 0; s < TOTAL_SLOTS; s += 72) {
+      baseTicks.push(s);
+    }
+
+    // Draw 6-hour vertical ticks in bottom row so gridlines stay consistent
+    for (const s of baseTicks) {
+      const x = Math.round(s * slotW);
       ctx.strokeStyle = s === DAY2_SLOT ? strongColor : gridColor;
       ctx.lineWidth = s === DAY2_SLOT ? 2 : 1;
       ctx.beginPath();
-      ctx.moveTo(x + 0.5, 0);
+      ctx.moveTo(x + 0.5, rowMidY);
       ctx.lineTo(x + 0.5, height);
       ctx.stroke();
+    }
 
-      if (s < TOTAL_SLOTS) {
-        const label = formatSlotShort(s, tz);
-        ctx.fillStyle = s === DAY2_SLOT ? strongColor : textColor;
-        ctx.fillText(s === DAY2_SLOT ? `Day 2 · ${label}` : label, x + 6, height / 2);
+    // Also keep Day 2 divider continuous across top row
+    ctx.save();
+    ctx.strokeStyle = strongColor;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(day2X + 0.5, 0);
+    ctx.lineTo(day2X + 0.5, rowMidY);
+    ctx.stroke();
+    ctx.restore();
+
+    function fitsAll(tickSlots) {
+      let prevEnd = -Infinity;
+      for (const s of tickSlots) {
+        const lbl = formatSlotClockOnly(s, tz);
+        const w = ctx.measureText(lbl).width;
+        const x = Math.round(s * slotW) + 5;
+        if (x < prevEnd + 10 || x + w > width - 4) {
+          return false;
+        }
+        prevEnd = x + w;
+      }
+      return true;
+    }
+
+    let chosenTicks = baseTicks;
+    if (!fitsAll(chosenTicks)) {
+      chosenTicks = baseTicks.filter((_, idx) => idx % 2 === 0); // 12h spacing
+    }
+    if (!fitsAll(chosenTicks)) {
+      chosenTicks = baseTicks.filter((_, idx) => idx % 4 === 0); // 24h spacing
+    }
+
+    ctx.fillStyle = softColor;
+    for (const s of chosenTicks) {
+      const lbl = formatSlotClockOnly(s, tz);
+      const x = Math.round(s * slotW) + 5;
+      const w = ctx.measureText(lbl).width;
+      if (x + w <= width - 4) {
+        ctx.fillText(lbl, x, rowMidY + (height - rowMidY) / 2);
       }
     }
   }, [filteredRows.length, canvasW, slotW, theme, tz]);
@@ -322,8 +419,8 @@ export default function TimelineTab({
           aria-label="Cell availability timeline"
         >
           <div className="timeline-sticky-top">
-            <div className="timeline-corner">Cell / Site</div>
-            <canvas ref={axisRef} className="timeline-axis" height={40} />
+            <div className="timeline-corner">Cell / Site ({tz})</div>
+            <canvas ref={axisRef} className="timeline-axis" height={56} />
           </div>
           <div className="timeline-body">
             <div className="timeline-labels" role="list">

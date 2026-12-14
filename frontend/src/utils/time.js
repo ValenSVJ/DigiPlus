@@ -46,6 +46,34 @@ export function formatSlotShort(slotIdx, tz = "UTC") {
   return `Dec ${day}, ${timePart}`;
 }
 
+export function formatSlotClockOnly(slotIdx, tz = "UTC") {
+  const full = formatSlotTime(slotIdx, tz);
+  // "2026-12-08 05:30 IST" -> "05:30"
+  return full.slice(11, 16);
+}
+
+export function formatSlotDateLabel(slotIdx, tz = "UTC") {
+  const full = formatSlotTime(slotIdx, tz);
+  const day = Number(full.slice(8, 10));
+  return `Dec ${day}`;
+}
+
+export function getFeedDateSpans(tz = "UTC") {
+  const spans = [];
+  let curLabel = formatSlotDateLabel(0, tz);
+  let startSlot = 0;
+  for (let s = 1; s < TOTAL_SLOTS; s++) {
+    const lbl = formatSlotDateLabel(s, tz);
+    if (lbl !== curLabel) {
+      spans.push({ startSlot, endSlot: s, label: curLabel });
+      curLabel = lbl;
+      startSlot = s;
+    }
+  }
+  spans.push({ startSlot, endSlot: TOTAL_SLOTS, label: curLabel });
+  return spans;
+}
+
 export function pickTzTime(utcStr, istStr, tz = "UTC") {
   return tz === "IST" ? istStr : utcStr;
 }
