@@ -165,7 +165,8 @@
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     })} GB`;
-    $("kpi-readings-sub").textContent = `${ov.answers.A1.toLocaleString("en-US")} clean readings (R1/R3)`;
+    const readingsCount = ov.diagnostics?.clean_readings ?? ov.answers.A1;
+    $("kpi-readings-sub").textContent = `${readingsCount.toLocaleString("en-US")} clean readings (R1/R3)`;
     $("kpi-prb").textContent = `${Number(h.mean_prb_pct).toFixed(2)}%`;
   }
 

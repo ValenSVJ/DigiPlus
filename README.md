@@ -7,26 +7,33 @@ An operations console and streaming telemetry pipeline built with the Python sta
 ## Run Steps
 
 1. Ensure `given_data/` contains `cells.csv`, `maintenance.csv`, and `kpi_5min.csv`.
-2. Start the pipeline and web console with:
+2. **Initial pass (builds `checkpoint.pkl` once)**:
    ```bash
    python noc.py
    ```
-   Optional flags:
-   - `--port 8080` (or `PORT` environment variable) to change the HTTP port.
-   - `--pipeline-only` to run the pipeline, write `answers.json`, print diagnostics, and exit.
-3. Open `http://127.0.0.1:8080/` in a browser.
+   Use `--pipeline-only` to run the pipeline, save `checkpoint.pkl`, write `answers.json` (`A1`–`A5`), print diagnostics, and exit without starting the HTTP server.
+3. **Incremental late-row & rule-change update (does not open `kpi_5min.csv`)**:
+   ```bash
+   python noc.py --late given_data/kpi_late.csv
+   ```
+   Loads `checkpoint.pkl`, applies rows from `given_data/kpi_late.csv`, recomputes only affected cells, re-runs incident detection under the updated 3-slot R5 rule, updates `answers.json` with `A6` and `A7` (preserving `A1`–`A5`), and serves the post-change console at `http://127.0.0.1:8080/`.
+4. Optional flags: `--port 8080` (or `PORT` env var) and `--checkpoint checkpoint.pkl`.
+
+## Change Request: Late Rows, Checkpoint & Updated R5
+
+- **One-pass checkpoint (`checkpoint.pkl`)**: Because no checkpoint existed originally, building `checkpoint.pkl` required one initial streaming pass over `kpi_5min.csv`. For every cell and slot, the checkpoint stores `(ingest_seq, dl_bytes_total, prb_util, rrc_conn, drop_calls, call_attempts, avail_sec)` along with pre-computed cell summaries and baseline `A1`–`A5`. `checkpoint.pkl` is excluded in `.gitignore`.
+- **Late-row application (`--late`)**: `run_late_update()` loads `checkpoint.pkl` (never opening `kpi_5min.csv`) and reads `kpi_late.csv` row by row. Rows arriving past the 2-hour R2 window are accepted regardless of R2, while R1 (`highest ingest_seq wins`) still governs collisions: gaps are filled (`72` rows) and newer `ingest_seq` readings replace older ones (`25` rows). Traffic deltas (R3), availability, and PRB are recomputed **only for affected cells** (`31` of `480`), since updating one counter shifts the delta of the cell's subsequent reading.
+- **Updated R5 rule (3 consecutive down slots)**: An incident now requires **3 or more consecutive down slots** (`avail_sec = 0`) per cell instead of 2 (`MIN_CONSECUTIVE_DOWN_SLOTS = 3` in `rules.py`). Overlapping sector incidents on the same site still merge into one site incident and classify as planned/unplanned via R6, producing post-change `A6 = 65575.59` GB and `A7 = 22` unplanned incidents while keeping baseline `A1`–`A5` intact.
 
 ## Design & Architecture
 
-- **Rule Isolation (`rules.py`)**: Each domain rule (`R1`–`R7`, decommission silence, and sleeping-cell detection) lives in its own small, pure function so individual rules can be modified cleanly on future change requests.
+- **Rule Isolation (`rules.py`)**: Each domain rule (`R1`–`R7`, decommission silence, and sleeping-cell detection) lives in its own small, pure function so individual rules can be inspected and updated independently.
 - **Streaming 4-Worker Pipeline (`pipeline.py`)**:
   - Reads `kpi_5min.csv` row by row with `csv.DictReader` without loading the file into memory.
   - Partitions rows deterministically by `cell_id` (`zlib.crc32(cell_id) % 4`) across 4 worker processes (`multiprocessing`) connected via bounded queues (`maxsize=512`).
   - Tracks the stream watermark (`max slot seen`) and finalises slots only once they are safely past the 2-hour late-arrival horizon (`slot_idx < watermark_slot - 24`), flushing remaining slots in strict chronological order at EOF.
-  - Writes `answers.json` with `"handover_ref": "NOC-8062"` and builds the in-memory telemetry model.
 - **HTTP API & Static Console (`noc.py` + `static/`)**:
-  - `ThreadingHTTPServer` serves `/api/overview`, `/api/answers`, `/api/incidents`, `/api/suspects`, `/api/timeline`, `/api/cells`, and `/api/cell/<cell_id>` (every JSON response includes `"handover_ref": "NOC-8062"`), plus the zero-dependency HTML/CSS/JS console.
-  - Timeline renders all 480 cells × 576 slots on `<canvas>` with a pinned cell-name column, Day 2 divider at slot 288, maintenance window shading, UTC + IST timestamps, light/dark themes, keyboard navigation, and Day 1 vs Day 2 traffic overlay charts.
+  - `ThreadingHTTPServer` serves `/api/overview`, `/api/answers`, `/api/incidents`, `/api/suspects`, `/api/timeline`, `/api/cells`, and `/api/cell/<cell_id>` (every JSON response includes `"handover_ref": "NOC-8062"`), plus the zero-dependency HTML/CSS/JS console showing post-change telemetry.
 
 ## Sleeping-Cell Detection Method
 

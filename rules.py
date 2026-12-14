@@ -85,11 +85,17 @@ def rule_r4_is_cell_down(avail_sec: int) -> bool:
     return avail_sec == 0
 
 
-def rule_r5_cell_down_runs(down_slots: Sequence[int]) -> List[Tuple[int, int]]:
+MIN_CONSECUTIVE_DOWN_SLOTS = 3
+
+
+def rule_r5_cell_down_runs(
+    down_slots: Sequence[int],
+    min_consecutive: int = MIN_CONSECUTIVE_DOWN_SLOTS,
+) -> List[Tuple[int, int]]:
     """R5 (part 1): Group consecutive down slots for one cell into incidents.
 
-    An incident requires 2 or more consecutive down slots; a single down slot
-    is ignored. Returns inclusive (start_slot, end_slot) tuples.
+    An incident requires min_consecutive (default 3) or more consecutive down
+    slots; shorter down runs are ignored. Returns inclusive (start_slot, end_slot).
     """
     if not down_slots:
         return []
@@ -100,11 +106,11 @@ def rule_r5_cell_down_runs(down_slots: Sequence[int]) -> List[Tuple[int, int]]:
         if slot == end + 1:
             end = slot
         else:
-            if end - start + 1 >= 2:
+            if end - start + 1 >= min_consecutive:
                 runs.append((start, end))
             start = slot
             end = slot
-    if end - start + 1 >= 2:
+    if end - start + 1 >= min_consecutive:
         runs.append((start, end))
     return runs
 

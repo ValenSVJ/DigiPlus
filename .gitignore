@@ -3,3 +3,8 @@ given_data/
 __pycache__/
 *.py[cod]
 *.log
+checkpoint.pkl
+checkpoint.pkl.tmp
+*.pkl
+node_modules/
+

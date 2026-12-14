@@ -13,7 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, unquote, urlparse
 
-from pipeline import HANDOVER_REF, print_diagnostics, run_pipeline
+from pipeline import (
+    DEFAULT_CHECKPOINT_PATH,
+    HANDOVER_REF,
+    print_diagnostics,
+    run_late_update,
+    run_pipeline,
+)
 from rules import DAY2_START_SLOT, TOTAL_SLOTS
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -24,9 +30,12 @@ def build_summary_sentence(state: dict) -> str:
     """Create a plain-English one-sentence summary of the night shift."""
     ans = state["answers"]
     diag = state["diagnostics"]
+    traffic_gb = ans.get("A6", ans["A2"])
+    unplanned = ans.get("A7", ans["A3"])
+    mean_prb = diag.get("post_mean_prb_pct", ans["A4"])
     return (
-        f"Across 480 cells over 48 hours, the network carried {ans['A2']:,.2f} GB "
-        f"at {ans['A4']:.2f}% mean PRB, with {ans['A3']} unplanned outages "
+        f"Across 480 cells over 48 hours, the network carried {traffic_gb:,.2f} GB "
+        f"at {mean_prb:.2f}% mean PRB, with {unplanned} unplanned outages "
         f"({diag['planned_incidents']} planned maintenance) and "
         f"{diag['sleeping_cells_count']} sleeping-cell suspects needing immediate follow-up."
     )
@@ -65,11 +74,11 @@ class ConsoleServer(ThreadingHTTPServer):
             "summary_sentence": build_summary_sentence(state),
             "answers": ans,
             "headline": {
-                "unplanned_incidents": ans["A3"],
+                "unplanned_incidents": ans.get("A7", ans["A3"]),
                 "planned_incidents": diag["planned_incidents"],
                 "sleeping_suspects": diag["sleeping_cells_count"],
-                "total_traffic_gb": ans["A2"],
-                "mean_prb_pct": ans["A4"],
+                "total_traffic_gb": ans.get("A6", ans["A2"]),
+                "mean_prb_pct": diag.get("post_mean_prb_pct", ans["A4"]),
                 "total_cells": len(state["cells"]),
                 "decommissioned_cells": diag["decommissioned_cells"],
             },
@@ -255,12 +264,33 @@ def main() -> None:
         action="store_true",
         help="Run pipeline, write answers.json, print diagnostics, and exit",
     )
+    parser.add_argument(
+        "--late",
+        default=None,
+        help="Path to late KPI CSV (loads checkpoint without reading kpi_5min.csv)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        default=os.path.join(BASE_DIR, DEFAULT_CHECKPOINT_PATH),
+        help="Path to checkpoint file (default checkpoint.pkl)",
+    )
     args = parser.parse_args()
 
     data_dir = os.path.join(BASE_DIR, "given_data")
     answers_path = os.path.join(BASE_DIR, "answers.json")
 
-    state = run_pipeline(data_dir=data_dir, answers_path=answers_path)
+    if args.late:
+        state = run_late_update(
+            late_path=args.late,
+            checkpoint_path=args.checkpoint,
+            answers_path=answers_path,
+        )
+    else:
+        state = run_pipeline(
+            data_dir=data_dir,
+            answers_path=answers_path,
+            checkpoint_path=args.checkpoint,
+        )
     print_diagnostics(state)
 
     if args.pipeline_only:

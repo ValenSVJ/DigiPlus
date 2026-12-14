@@ -1,4 +1,4 @@
-"""Streaming 4-worker multiprocessing pipeline for Night Shift Handover."""
+"""Streaming 4-worker pipeline and incremental late-row checkpointing."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 import json
 import multiprocessing as mp
 import os
+import pickle
 import time
 import zlib
 from collections import defaultdict
@@ -15,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 from rules import (
     BYTES_PER_GB,
     DAY2_START_SLOT,
-    MAX_LATENESS_SLOTS,
+    MIN_CONSECUTIVE_DOWN_SLOTS,
     SLOT_SECONDS,
     TOTAL_SLOTS,
     SlotReading,
@@ -35,6 +36,7 @@ from rules import (
 HANDOVER_REF = "NOC-8062"
 NUM_WORKERS = 4
 QUEUE_MAXSIZE = 512
+DEFAULT_CHECKPOINT_PATH = "checkpoint.pkl"
 
 UTC = timezone.utc
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -62,12 +64,6 @@ def slot_to_utc_str(slot_idx: int) -> str:
     """Format slot start timestamp in UTC."""
     dt = FEED_START_DT + timedelta(seconds=slot_idx * SLOT_SECONDS)
     return dt.strftime("%Y-%m-%d %H:%M UTC")
-
-
-def slot_to_utc_iso(slot_idx: int) -> str:
-    """Format slot start timestamp in ISO-8601 UTC."""
-    dt = FEED_START_DT + timedelta(seconds=slot_idx * SLOT_SECONDS)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def slot_to_ist_str(slot_idx: int) -> str:
@@ -136,7 +132,7 @@ class _CellAccumulator:
     __slots__ = (
         "meta",
         "pending",
-        "next_finalise_slot",
+        "slot_records",
         "prev_dl_bytes",
         "clean_readings",
         "duplicates_dropped",
@@ -156,7 +152,7 @@ class _CellAccumulator:
     def __init__(self, meta: dict) -> None:
         self.meta = meta
         self.pending: Dict[int, SlotReading] = {}
-        self.next_finalise_slot = 0
+        self.slot_records: Dict[int, tuple] = {}
         self.prev_dl_bytes: Optional[int] = None
         self.clean_readings = 0
         self.duplicates_dropped = 0
@@ -180,7 +176,7 @@ class _CellAccumulator:
             self.duplicates_dropped += 1
 
     def finalise_up_to(self, watermark_slot: Optional[int]) -> int:
-        """Finalise all buffered slots safely older than the 2-hour window (or all if None)."""
+        """Finalise buffered slots safely older than the 2-hour window (or all if None)."""
         if not self.pending:
             return 0
         if watermark_slot is None:
@@ -193,6 +189,15 @@ class _CellAccumulator:
         for s in ready_slots:
             reading = self.pending.pop(s)
             self.clean_readings += 1
+            self.slot_records[s] = (
+                reading.ingest_seq,
+                reading.dl_bytes_total,
+                reading.prb_raw,
+                reading.rrc_conn,
+                reading.drop_calls,
+                reading.call_attempts,
+                reading.avail_sec,
+            )
             traffic, restarted = rule_r3_traffic_bytes(
                 self.prev_dl_bytes, reading.dl_bytes_total
             )
@@ -215,6 +220,65 @@ class _CellAccumulator:
                 self.slot_attempts[s] = reading.call_attempts
             finalised += 1
         return finalised
+
+
+def _recompute_cell_from_slots(
+    slot_records: Dict[int, tuple],
+    prev_duplicates_dropped: int = 0,
+) -> dict:
+    """Recompute traffic deltas, PRB raw sums, and slot arrays for one cell in time order."""
+    prev_dl: Optional[int] = None
+    clean_readings = 0
+    total_bytes = 0
+    restarts = 0
+    prb_sum_raw = 0.0
+    prb_cnt = 0
+    down_slots: List[int] = []
+
+    slot_traffic: List[Optional[int]] = [None] * TOTAL_SLOTS
+    slot_prb_raw: List[Optional[float]] = [None] * TOTAL_SLOTS
+    slot_avail: List[Optional[int]] = [None] * TOTAL_SLOTS
+    slot_rrc: List[Optional[int]] = [None] * TOTAL_SLOTS
+    slot_drops: List[Optional[int]] = [None] * TOTAL_SLOTS
+    slot_attempts: List[Optional[int]] = [None] * TOTAL_SLOTS
+
+    for s in sorted(slot_records.keys()):
+        _, dl, prb_raw, rrc, drops, attempts, avail = slot_records[s]
+        clean_readings += 1
+        traffic, restarted = rule_r3_traffic_bytes(prev_dl, dl)
+        prev_dl = dl
+        total_bytes += traffic
+        if restarted:
+            restarts += 1
+        if prb_raw is not None:
+            prb_sum_raw += prb_raw
+            prb_cnt += 1
+        if rule_r4_is_cell_down(avail):
+            down_slots.append(s)
+
+        if 0 <= s < TOTAL_SLOTS:
+            slot_traffic[s] = traffic
+            slot_prb_raw[s] = prb_raw
+            slot_avail[s] = avail
+            slot_rrc[s] = rrc
+            slot_drops[s] = drops
+            slot_attempts[s] = attempts
+
+    return {
+        "clean_readings": clean_readings,
+        "duplicates_dropped": prev_duplicates_dropped,
+        "total_bytes": total_bytes,
+        "restarts": restarts,
+        "prb_sum_raw": prb_sum_raw,
+        "prb_cnt": prb_cnt,
+        "down_slots": down_slots,
+        "slot_traffic": slot_traffic,
+        "slot_prb_raw": slot_prb_raw,
+        "slot_avail": slot_avail,
+        "slot_rrc": slot_rrc,
+        "slot_drops": slot_drops,
+        "slot_attempts": slot_attempts,
+    }
 
 
 def _worker_main(
@@ -257,33 +321,10 @@ def _worker_main(
             break
 
     cell_results: Dict[str, dict] = {}
-    cell_runs: List[Tuple[str, str, int, int]] = []
-    sleeping_runs: List[dict] = []
+    cell_slots: Dict[str, Dict[int, tuple]] = {}
 
     for cid, acc in accumulators.items():
-        meta = acc.meta
-        down_runs = rule_r5_cell_down_runs(acc.down_slots)
-        for start_s, end_s in down_runs:
-            cell_runs.append((meta["site_id"], cid, start_s, end_s))
-
-        sleep_hits = detect_cell_sleeping_runs(
-            acc.slot_traffic,
-            acc.slot_avail,
-            acc.slot_rrc,
-            meta["decomm_slot"],
-        )
-        for hit in sleep_hits:
-            sleeping_runs.append(
-                {
-                    "cell_id": cid,
-                    "site_id": meta["site_id"],
-                    "cluster": meta["cluster"],
-                    "vendor": meta["vendor"],
-                    "band_mhz": meta["band_mhz"],
-                    **hit,
-                }
-            )
-
+        cell_slots[cid] = acc.slot_records
         cell_results[cid] = {
             "clean_readings": acc.clean_readings,
             "duplicates_dropped": acc.duplicates_dropped,
@@ -307,25 +348,28 @@ def _worker_main(
             "finalised_slots": finalised_slots_count,
             "watermark_flushes": watermark_flushes,
             "vendor_max_prb": vendor_max_prb,
-            "cell_runs": cell_runs,
-            "sleeping_runs": sleeping_runs,
+            "cell_slots": cell_slots,
             "cell_results": cell_results,
         }
     )
 
 
 def _format_answers_json(answers: dict) -> str:
-    """Serialize answers.json preserving exactly 2 decimal places on A2 and A4."""
-    return (
-        "{\n"
-        f'  "handover_ref": {json.dumps(answers["handover_ref"])},\n'
-        f'  "A1": {answers["A1"]},\n'
-        f'  "A2": {answers["A2"]:.2f},\n'
-        f'  "A3": {answers["A3"]},\n'
-        f'  "A4": {answers["A4"]:.2f},\n'
-        f'  "A5": {json.dumps(answers["A5"])}\n'
-        "}\n"
-    )
+    """Serialize answers.json preserving 2 decimal places on GB and PRB figures."""
+    lines = [
+        "{",
+        f'  "handover_ref": {json.dumps(answers["handover_ref"])},',
+        f'  "A1": {answers["A1"]},',
+        f'  "A2": {answers["A2"]:.2f},',
+        f'  "A3": {answers["A3"]},',
+        f'  "A4": {answers["A4"]:.2f},',
+        f'  "A5": {json.dumps(answers["A5"])}' + ("," if "A6" in answers else ""),
+    ]
+    if "A6" in answers:
+        lines.append(f'  "A6": {answers["A6"]:.2f},')
+        lines.append(f'  "A7": {answers["A7"]}')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
 
 
 def _build_cell_timeline_states(
@@ -335,7 +379,6 @@ def _build_cell_timeline_states(
 ) -> List[int]:
     """Encode 576-slot status per cell: 0=missing, 1=up, 2=down, 3=sleeping, 4=decomm."""
     states = [0] * TOTAL_SLOTS
-    decomm_slot = meta["decomm_slot"]
     sleep_set = set()
     for a, b in sleep_windows:
         for s in range(a, b + 1):
@@ -358,118 +401,25 @@ def _build_cell_timeline_states(
     return states
 
 
-def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json") -> dict:
-    """Execute the full streaming pipeline, write answers.json, and return console state."""
-    t0 = time.perf_counter()
-
-    cells_path = os.path.join(data_dir, "cells.csv")
-    maint_path = os.path.join(data_dir, "maintenance.csv")
-    kpi_path = os.path.join(data_dir, "kpi_5min.csv")
-
-    cells = load_cells(cells_path)
-    maint_windows = load_maintenance(maint_path)
+def _assemble_console_state(
+    cells: Dict[str, dict],
+    maint_windows: List[dict],
+    cell_results: Dict[str, dict],
+    global_vendor_max_prb: Dict[str, float],
+    min_down_slots: int,
+    elapsed_sec: float,
+    base_diag: dict,
+    baseline_answers: Optional[dict] = None,
+    late_diag: Optional[dict] = None,
+) -> dict:
+    """Compute aggregates, incidents (R5/R6), sleeping cells, and UI payloads."""
     maint_by_site: Dict[str, List[dict]] = defaultdict(list)
     for win in maint_windows:
         maint_by_site[win["site_id"]].append(win)
 
-    partitioned_cells: List[Dict[str, dict]] = [{} for _ in range(NUM_WORKERS)]
-    for cid, meta in cells.items():
-        partitioned_cells[partition_for_cell(cid)][cid] = meta
-
-    ctx = mp.get_context("spawn")
-    in_queues = [ctx.Queue(maxsize=QUEUE_MAXSIZE) for _ in range(NUM_WORKERS)]
-    out_queue = ctx.Queue()
-
-    workers = [
-        ctx.Process(
-            target=_worker_main,
-            args=(wid, partitioned_cells[wid], in_queues[wid], out_queue),
-            name=f"kpi-worker-{wid}",
-        )
-        for wid in range(NUM_WORKERS)
-    ]
-    for w in workers:
-        w.start()
-
-    rows_read = 0
-    watermark_slot = -1
-    max_lag_slots = 0
-    late_rows_count = 0
-    wm_broadcasts = 0
-
-    ts_slot_cache: Dict[str, int] = {}
-    with open(kpi_path, "r", newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            rows_read += 1
-            ts_str = row["ts"]
-            slot_idx = ts_slot_cache.get(ts_str)
-            if slot_idx is None:
-                slot_idx = ts_to_slot(parse_utc_ts(ts_str))
-                ts_slot_cache[ts_str] = slot_idx
-            if slot_idx > watermark_slot:
-                watermark_slot = slot_idx
-                wm_broadcasts += 1
-                for q in in_queues:
-                    q.put(("WM", watermark_slot))
-            else:
-                lag = watermark_slot - slot_idx
-                if lag > 0:
-                    late_rows_count += 1
-                    if lag > max_lag_slots:
-                        max_lag_slots = lag
-
-            prb_str = row["prb_util"]
-            cid = row["cell_id"]
-            in_queues[partition_for_cell(cid)].put(
-                (
-                    "ROW",
-                    cid,
-                    slot_idx,
-                    int(row["ingest_seq"]),
-                    int(row["dl_bytes_total"]),
-                    float(prb_str) if prb_str != "" else None,
-                    int(row["rrc_conn"]),
-                    int(row["drop_calls"]),
-                    int(row["call_attempts"]),
-                    int(row["avail_sec"]),
-                )
-            )
-
-    for q in in_queues:
-        q.put(("EOF", None))
-
-    worker_outputs = [out_queue.get() for _ in range(NUM_WORKERS)]
-    for w in workers:
-        w.join()
-
-    # Global vendor PRB scale detection (R7)
-    global_vendor_max_prb: Dict[str, float] = {}
-    all_cell_runs: List[Tuple[str, str, int, int]] = []
-    raw_sleeping_runs: List[dict] = []
-    cell_results: Dict[str, dict] = {}
-    worker_stats: List[dict] = []
-
-    for wout in sorted(worker_outputs, key=lambda x: x["worker_id"]):
-        worker_stats.append(
-            {
-                "worker_id": wout["worker_id"],
-                "cells": len(partitioned_cells[wout["worker_id"]]),
-                "rows_processed": wout["rows_processed"],
-                "finalised_slots": wout["finalised_slots"],
-            }
-        )
-        for v, vmax in wout["vendor_max_prb"].items():
-            if v not in global_vendor_max_prb or vmax > global_vendor_max_prb[v]:
-                global_vendor_max_prb[v] = vmax
-        all_cell_runs.extend(wout["cell_runs"])
-        raw_sleeping_runs.extend(wout["sleeping_runs"])
-        cell_results.update(wout["cell_results"])
-
     vendor_scales = rule_r7_detect_vendor_prb_scales(global_vendor_max_prb)
 
-    # Aggregate A1, A2, A4 and per-vendor PRB stats
-    a1_clean_readings = 0
+    clean_readings = 0
     total_duplicates = 0
     total_bytes = 0
     total_restarts = 0
@@ -477,11 +427,14 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
     prb_cnt = 0
     vendor_prb_agg: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0])
 
+    all_cell_runs: List[Tuple[str, str, int, int]] = []
+    raw_sleeping_runs: List[dict] = []
+
     for cid, meta in cells.items():
         cres = cell_results[cid]
         v = meta["vendor"]
         scale = vendor_scales.get(v, 1.0)
-        a1_clean_readings += cres["clean_readings"]
+        clean_readings += cres["clean_readings"]
         total_duplicates += cres["duplicates_dropped"]
         total_bytes += cres["total_bytes"]
         total_restarts += cres["restarts"]
@@ -491,8 +444,30 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
         vendor_prb_agg[v][0] += scaled_sum
         vendor_prb_agg[v][1] += cres["prb_cnt"]
 
-    a2_total_gb = round(total_bytes / BYTES_PER_GB, 2)
-    a4_mean_prb = round(prb_sum_pct / prb_cnt, 2) if prb_cnt else 0.0
+        down_runs = rule_r5_cell_down_runs(cres["down_slots"], min_consecutive=min_down_slots)
+        for start_s, end_s in down_runs:
+            all_cell_runs.append((meta["site_id"], cid, start_s, end_s))
+
+        sleep_hits = detect_cell_sleeping_runs(
+            cres["slot_traffic"],
+            cres["slot_avail"],
+            cres["slot_rrc"],
+            meta["decomm_slot"],
+        )
+        for hit in sleep_hits:
+            raw_sleeping_runs.append(
+                {
+                    "cell_id": cid,
+                    "site_id": meta["site_id"],
+                    "cluster": meta["cluster"],
+                    "vendor": meta["vendor"],
+                    "band_mhz": meta["band_mhz"],
+                    **hit,
+                }
+            )
+
+    post_total_gb = round(total_bytes / BYTES_PER_GB, 2)
+    post_mean_prb = round(prb_sum_pct / prb_cnt, 2) if prb_cnt else 0.0
 
     # R5 & R6: Merge site incidents and classify planned vs unplanned
     merged_site_incidents = rule_r5_merge_site_incidents(all_cell_runs)
@@ -556,10 +531,8 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
             }
         )
 
-    # Sort incidents by severity (unplanned first, then affected cells & duration)
     incidents.sort(key=lambda x: (-x["severity_score"], x["start_slot"], x["site_id"]))
 
-    # Annotate maintenance windows with observed status
     enriched_windows: List[dict] = []
     for win in maint_windows:
         enriched_windows.append(
@@ -577,7 +550,6 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
             }
         )
 
-    # Sleeping cell suspects
     sleeping_suspects: List[dict] = []
     sleep_windows_by_cell: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
     for hit in sorted(raw_sleeping_runs, key=lambda x: (-x["duration_slots"], x["cell_id"])):
@@ -619,21 +591,24 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
         )
 
     sleeping_cell_ids = sorted({s["cell_id"] for s in sleeping_suspects})
-    a5_sleeping_csv = ",".join(sleeping_cell_ids)
+    sleeping_csv = ",".join(sleeping_cell_ids)
 
-    answers = {
-        "handover_ref": HANDOVER_REF,
-        "A1": a1_clean_readings,
-        "A2": a2_total_gb,
-        "A3": unplanned_count,
-        "A4": a4_mean_prb,
-        "A5": a5_sleeping_csv,
-    }
+    if baseline_answers is None:
+        answers = {
+            "handover_ref": HANDOVER_REF,
+            "A1": clean_readings,
+            "A2": post_total_gb,
+            "A3": unplanned_count,
+            "A4": post_mean_prb,
+            "A5": sleeping_csv,
+        }
+    else:
+        answers = {
+            **baseline_answers,
+            "A6": post_total_gb,
+            "A7": unplanned_count,
+        }
 
-    with open(answers_path, "w", encoding="utf-8") as fh:
-        fh.write(_format_answers_json(answers))
-
-    # Build compact UI payloads per cell
     cell_incident_counts: Dict[str, int] = defaultdict(int)
     cell_unplanned_counts: Dict[str, int] = defaultdict(int)
     for inc in incidents:
@@ -722,7 +697,6 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
             "call_attempts": cres["slot_attempts"],
         }
 
-    elapsed = time.perf_counter() - t0
     vendor_diag = {}
     for v in sorted(global_vendor_max_prb.keys()):
         v_sum, v_cnt = vendor_prb_agg[v]
@@ -734,22 +708,22 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
         }
 
     diagnostics = {
-        "elapsed_sec": round(elapsed, 2),
-        "rows_read": rows_read,
-        "clean_readings_a1": a1_clean_readings,
+        **base_diag,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "clean_readings": clean_readings,
         "duplicates_dropped_r1": total_duplicates,
-        "late_rows_seen": late_rows_count,
-        "max_lateness_slots": max_lag_slots,
-        "max_lateness_min": max_lag_slots * 5,
-        "watermark_broadcasts": wm_broadcasts,
         "counter_restarts_r3": total_restarts,
+        "min_down_slots_r5": min_down_slots,
         "planned_incidents": planned_count,
-        "unplanned_incidents_a3": unplanned_count,
+        "unplanned_incidents": unplanned_count,
+        "post_total_traffic_gb": post_total_gb,
+        "post_mean_prb_pct": post_mean_prb,
         "sleeping_cells_count": len(sleeping_cell_ids),
         "decommissioned_cells": sum(1 for c in cells.values() if c["decomm_slot"] is not None),
         "vendor_prb": vendor_diag,
-        "workers": worker_stats,
     }
+    if late_diag is not None:
+        diagnostics["late_update"] = late_diag
 
     return {
         "handover_ref": HANDOVER_REF,
@@ -764,37 +738,361 @@ def run_pipeline(data_dir: str = "given_data", answers_path: str = "answers.json
     }
 
 
+def save_checkpoint(
+    checkpoint_path: str,
+    cells: Dict[str, dict],
+    maint_windows: List[dict],
+    vendor_max_prb: Dict[str, float],
+    baseline_answers: dict,
+    cell_slots: Dict[str, Dict[int, tuple]],
+    cell_results: Dict[str, dict],
+    base_diag: dict,
+) -> None:
+    """Persist per-cell/slot checkpoint so late arrivals never re-read kpi_5min.csv."""
+    payload = {
+        "version": 1,
+        "cells": cells,
+        "maintenance_windows": maint_windows,
+        "vendor_max_prb": vendor_max_prb,
+        "baseline_answers": baseline_answers,
+        "cell_slots": cell_slots,
+        "cell_results": cell_results,
+        "base_diag": base_diag,
+    }
+    tmp_path = f"{checkpoint_path}.tmp"
+    with open(tmp_path, "wb") as fh:
+        pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp_path, checkpoint_path)
+
+
+def run_pipeline(
+    data_dir: str = "given_data",
+    answers_path: str = "answers.json",
+    checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
+) -> dict:
+    """Execute initial streaming pipeline, save checkpoint, write answers.json."""
+    t0 = time.perf_counter()
+
+    cells_path = os.path.join(data_dir, "cells.csv")
+    maint_path = os.path.join(data_dir, "maintenance.csv")
+    kpi_path = os.path.join(data_dir, "kpi_5min.csv")
+
+    cells = load_cells(cells_path)
+    maint_windows = load_maintenance(maint_path)
+
+    partitioned_cells: List[Dict[str, dict]] = [{} for _ in range(NUM_WORKERS)]
+    for cid, meta in cells.items():
+        partitioned_cells[partition_for_cell(cid)][cid] = meta
+
+    ctx = mp.get_context("spawn")
+    in_queues = [ctx.Queue(maxsize=QUEUE_MAXSIZE) for _ in range(NUM_WORKERS)]
+    out_queue = ctx.Queue()
+
+    workers = [
+        ctx.Process(
+            target=_worker_main,
+            args=(wid, partitioned_cells[wid], in_queues[wid], out_queue),
+            name=f"kpi-worker-{wid}",
+        )
+        for wid in range(NUM_WORKERS)
+    ]
+    for w in workers:
+        w.start()
+
+    rows_read = 0
+    watermark_slot = -1
+    max_lag_slots = 0
+    late_rows_count = 0
+    wm_broadcasts = 0
+
+    ts_slot_cache: Dict[str, int] = {}
+    with open(kpi_path, "r", newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            rows_read += 1
+            ts_str = row["ts"]
+            slot_idx = ts_slot_cache.get(ts_str)
+            if slot_idx is None:
+                slot_idx = ts_to_slot(parse_utc_ts(ts_str))
+                ts_slot_cache[ts_str] = slot_idx
+            if slot_idx > watermark_slot:
+                watermark_slot = slot_idx
+                wm_broadcasts += 1
+                for q in in_queues:
+                    q.put(("WM", watermark_slot))
+            else:
+                lag = watermark_slot - slot_idx
+                if lag > 0:
+                    late_rows_count += 1
+                    if lag > max_lag_slots:
+                        max_lag_slots = lag
+
+            prb_str = row["prb_util"]
+            cid = row["cell_id"]
+            in_queues[partition_for_cell(cid)].put(
+                (
+                    "ROW",
+                    cid,
+                    slot_idx,
+                    int(row["ingest_seq"]),
+                    int(row["dl_bytes_total"]),
+                    float(prb_str) if prb_str != "" else None,
+                    int(row["rrc_conn"]),
+                    int(row["drop_calls"]),
+                    int(row["call_attempts"]),
+                    int(row["avail_sec"]),
+                )
+            )
+
+    for q in in_queues:
+        q.put(("EOF", None))
+
+    worker_outputs = [out_queue.get() for _ in range(NUM_WORKERS)]
+    for w in workers:
+        w.join()
+
+    global_vendor_max_prb: Dict[str, float] = {}
+    cell_slots: Dict[str, Dict[int, tuple]] = {}
+    cell_results: Dict[str, dict] = {}
+    worker_stats: List[dict] = []
+
+    for wout in sorted(worker_outputs, key=lambda x: x["worker_id"]):
+        worker_stats.append(
+            {
+                "worker_id": wout["worker_id"],
+                "cells": len(partitioned_cells[wout["worker_id"]]),
+                "rows_processed": wout["rows_processed"],
+                "finalised_slots": wout["finalised_slots"],
+            }
+        )
+        for v, vmax in wout["vendor_max_prb"].items():
+            if v not in global_vendor_max_prb or vmax > global_vendor_max_prb[v]:
+                global_vendor_max_prb[v] = vmax
+        cell_slots.update(wout["cell_slots"])
+        cell_results.update(wout["cell_results"])
+
+    base_diag = {
+        "mode": "initial_stream",
+        "rows_read": rows_read,
+        "late_rows_seen": late_rows_count,
+        "max_lateness_slots": max_lag_slots,
+        "max_lateness_min": max_lag_slots * 5,
+        "watermark_broadcasts": wm_broadcasts,
+        "workers": worker_stats,
+    }
+
+    # Initial pass preserves pre-change baseline A1..A5 (R5 = 2 consecutive slots)
+    state = _assemble_console_state(
+        cells=cells,
+        maint_windows=maint_windows,
+        cell_results=cell_results,
+        global_vendor_max_prb=global_vendor_max_prb,
+        min_down_slots=2,
+        elapsed_sec=time.perf_counter() - t0,
+        base_diag=base_diag,
+    )
+
+    save_checkpoint(
+        checkpoint_path=checkpoint_path,
+        cells=cells,
+        maint_windows=maint_windows,
+        vendor_max_prb=global_vendor_max_prb,
+        baseline_answers=state["answers"],
+        cell_slots=cell_slots,
+        cell_results=cell_results,
+        base_diag=base_diag,
+    )
+
+    with open(answers_path, "w", encoding="utf-8") as fh:
+        fh.write(_format_answers_json(state["answers"]))
+
+    return state
+
+
+def run_late_update(
+    late_path: str,
+    checkpoint_path: str = DEFAULT_CHECKPOINT_PATH,
+    answers_path: str = "answers.json",
+) -> dict:
+    """Load checkpoint, apply late rows (despite R2, obeying R1), recompute only affected cells, apply 3-slot R5."""
+    if not os.path.isfile(checkpoint_path):
+        raise FileNotFoundError(
+            f"Checkpoint not found at {checkpoint_path}. Run initial pass once first to build it."
+        )
+
+    t0 = time.perf_counter()
+    with open(checkpoint_path, "rb") as fh:
+        ckpt = pickle.load(fh)
+
+    cells: Dict[str, dict] = ckpt["cells"]
+    maint_windows: List[dict] = ckpt["maintenance_windows"]
+    vendor_max_prb: Dict[str, float] = dict(ckpt["vendor_max_prb"])
+    baseline_answers: dict = dict(ckpt["baseline_answers"])
+    cell_slots: Dict[str, Dict[int, tuple]] = ckpt["cell_slots"]
+    cell_results: Dict[str, dict] = ckpt["cell_results"]
+    base_diag: dict = dict(ckpt["base_diag"])
+
+    late_rows_read = 0
+    gaps_filled = 0
+    readings_replaced = 0
+    skipped_older_seq = 0
+    affected_cells = set()
+    ts_slot_cache: Dict[str, int] = {}
+
+    with open(late_path, "r", newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            late_rows_read += 1
+            cid = row["cell_id"]
+            ts_str = row["ts"]
+            slot_idx = ts_slot_cache.get(ts_str)
+            if slot_idx is None:
+                slot_idx = ts_to_slot(parse_utc_ts(ts_str))
+                ts_slot_cache[ts_str] = slot_idx
+
+            prb_str = row["prb_util"]
+            prb_raw = float(prb_str) if prb_str != "" else None
+            if prb_raw is not None:
+                v = cells[cid]["vendor"]
+                if v not in vendor_max_prb or prb_raw > vendor_max_prb[v]:
+                    vendor_max_prb[v] = prb_raw
+
+            candidate = SlotReading(
+                slot_idx=slot_idx,
+                ingest_seq=int(row["ingest_seq"]),
+                dl_bytes_total=int(row["dl_bytes_total"]),
+                prb_raw=prb_raw,
+                rrc_conn=int(row["rrc_conn"]),
+                drop_calls=int(row["drop_calls"]),
+                call_attempts=int(row["call_attempts"]),
+                avail_sec=int(row["avail_sec"]),
+            )
+
+            existing_tuple = cell_slots[cid].get(slot_idx)
+            if existing_tuple is None:
+                cell_slots[cid][slot_idx] = (
+                    candidate.ingest_seq,
+                    candidate.dl_bytes_total,
+                    candidate.prb_raw,
+                    candidate.rrc_conn,
+                    candidate.drop_calls,
+                    candidate.call_attempts,
+                    candidate.avail_sec,
+                )
+                gaps_filled += 1
+                affected_cells.add(cid)
+            else:
+                existing = SlotReading(
+                    slot_idx=slot_idx,
+                    ingest_seq=existing_tuple[0],
+                    dl_bytes_total=existing_tuple[1],
+                    prb_raw=existing_tuple[2],
+                    rrc_conn=existing_tuple[3],
+                    drop_calls=existing_tuple[4],
+                    call_attempts=existing_tuple[5],
+                    avail_sec=existing_tuple[6],
+                )
+                winner, _ = rule_r1_deduplicate(existing, candidate)
+                if winner is candidate:
+                    cell_slots[cid][slot_idx] = (
+                        candidate.ingest_seq,
+                        candidate.dl_bytes_total,
+                        candidate.prb_raw,
+                        candidate.rrc_conn,
+                        candidate.drop_calls,
+                        candidate.call_attempts,
+                        candidate.avail_sec,
+                    )
+                    readings_replaced += 1
+                    affected_cells.add(cid)
+                else:
+                    skipped_older_seq += 1
+
+    # Recompute traffic & KPIs ONLY for affected cells
+    for cid in sorted(affected_cells):
+        prev_dups = cell_results[cid]["duplicates_dropped"]
+        cell_results[cid] = _recompute_cell_from_slots(
+            cell_slots[cid], prev_duplicates_dropped=prev_dups
+        )
+
+    late_diag = {
+        "late_file": late_path,
+        "late_rows_read": late_rows_read,
+        "gaps_filled": gaps_filled,
+        "readings_replaced": readings_replaced,
+        "skipped_older_seq": skipped_older_seq,
+        "affected_cells_recomputed": len(affected_cells),
+        "total_cells": len(cells),
+    }
+
+    state = _assemble_console_state(
+        cells=cells,
+        maint_windows=maint_windows,
+        cell_results=cell_results,
+        global_vendor_max_prb=vendor_max_prb,
+        min_down_slots=MIN_CONSECUTIVE_DOWN_SLOTS,
+        elapsed_sec=time.perf_counter() - t0,
+        base_diag={**base_diag, "mode": "checkpoint_plus_late"},
+        baseline_answers=baseline_answers,
+        late_diag=late_diag,
+    )
+
+    with open(answers_path, "w", encoding="utf-8") as fh:
+        fh.write(_format_answers_json(state["answers"]))
+
+    return state
+
+
 def print_diagnostics(state: dict) -> None:
     """Print clear pipeline diagnostics and headline answers to stdout."""
     ans = state["answers"]
     diag = state["diagnostics"]
     print("=== Night Shift Handover Pipeline Diagnostics ===")
     print(f"Handover Ref      : {ans['handover_ref']}")
-    print(f"Elapsed           : {diag['elapsed_sec']:.2f}s (4 workers, bounded queue={QUEUE_MAXSIZE})")
-    print(f"Rows read (stream): {diag['rows_read']}")
-    print(f"Duplicates (R1)   : {diag['duplicates_dropped_r1']} dropped -> A1 = {ans['A1']}")
-    print(
-        f"Late arrivals (R2): {diag['late_rows_seen']} rows, "
-        f"max lag = {diag['max_lateness_slots']} slots ({diag['max_lateness_min']} min <= 120 min)"
-    )
-    print(f"Counter restarts  : {diag['counter_restarts_r3']} -> A2 = {ans['A2']:.2f} GB")
-    print(
-        f"Incidents (R5/R6) : {diag['planned_incidents']} planned, "
-        f"{diag['unplanned_incidents_a3']} unplanned -> A3 = {ans['A3']}"
-    )
-    print(f"Mean PRB % (R7)   : A4 = {ans['A4']:.2f}%")
-    for v, info in diag["vendor_prb"].items():
+    print(f"Mode              : {diag.get('mode', 'initial_stream')}")
+    print(f"Elapsed           : {diag['elapsed_sec']:.2f}s")
+    if "late_update" in diag:
+        ld = diag["late_update"]
+        print(f"Late file         : {ld['late_file']} (checkpoint loaded; kpi_5min.csv NOT opened)")
         print(
-            f"  Vendor {v:7s}: raw_max={info['raw_max']} | {info['detected_scale']} | "
-            f"mean={info['mean_prb_pct']:.2f}% (n={info['count']})"
+            f"Late rows merged  : {ld['late_rows_read']} read | "
+            f"{ld['gaps_filled']} filled gaps, {ld['readings_replaced']} replaced readings, "
+            f"{ld['skipped_older_seq']} older seq ignored"
         )
-    print(f"Sleeping cells    : A5 = {ans['A5']}")
-    print(f"Decommissioned    : {diag['decommissioned_cells']} cells")
-    for w in diag["workers"]:
         print(
-            f"  Worker {w['worker_id']}: cells={w['cells']}, "
-            f"rows={w['rows_processed']}, finalised={w['finalised_slots']}"
+            f"Cells recomputed  : {ld['affected_cells_recomputed']} / {ld['total_cells']} affected cells"
         )
+        print(f"Preserved A1..A5  : A1={ans['A1']}, A2={ans['A2']:.2f}, A3={ans['A3']}, A4={ans['A4']:.2f}, A5={ans['A5']}")
+        print(f"Post-change Traffic: A6 = {ans['A6']:.2f} GB")
+        print(
+            f"Post-change R5 (3+): {diag['planned_incidents']} planned, "
+            f"{diag['unplanned_incidents']} unplanned -> A7 = {ans['A7']}"
+        )
+        print(f"Post-change PRB   : {diag['post_mean_prb_pct']:.2f}%")
+    else:
+        print(f"Rows read (stream): {diag['rows_read']}")
+        print(f"Duplicates (R1)   : {diag['duplicates_dropped_r1']} dropped -> A1 = {ans['A1']}")
+        print(
+            f"Late arrivals (R2): {diag['late_rows_seen']} rows, "
+            f"max lag = {diag['max_lateness_slots']} slots ({diag['max_lateness_min']} min <= 120 min)"
+        )
+        print(f"Counter restarts  : {diag['counter_restarts_r3']} -> A2 = {ans['A2']:.2f} GB")
+        print(
+            f"Incidents (R5/R6) : {diag['planned_incidents']} planned, "
+            f"{diag['unplanned_incidents']} unplanned -> A3 = {ans['A3']}"
+        )
+        print(f"Mean PRB % (R7)   : A4 = {ans['A4']:.2f}%")
+        for v, info in diag["vendor_prb"].items():
+            print(
+                f"  Vendor {v:7s}: raw_max={info['raw_max']} | {info['detected_scale']} | "
+                f"mean={info['mean_prb_pct']:.2f}% (n={info['count']})"
+            )
+        print(f"Sleeping cells    : A5 = {ans['A5']}")
+        print(f"Decommissioned    : {diag['decommissioned_cells']} cells")
+        for w in diag["workers"]:
+            print(
+                f"  Worker {w['worker_id']}: cells={w['cells']}, "
+                f"rows={w['rows_processed']}, finalised={w['finalised_slots']}"
+            )
     print("=================================================")
 
 
