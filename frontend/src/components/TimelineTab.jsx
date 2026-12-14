@@ -8,8 +8,8 @@ import {
   formatSlotTime,
 } from "../utils/time";
 
-const ROW_H = 18;
-const SLOT_W = 2;
+const ROW_H = 22;
+const LABEL_COL_W = 210;
 
 export default function TimelineTab({
   timeline,
@@ -24,6 +24,8 @@ export default function TimelineTab({
   onSelectCell,
 }) {
   const [hoverInfo, setHoverInfo] = useState(null);
+  const [canvasW, setCanvasW] = useState(760);
+  const viewportRef = useRef(null);
   const axisRef = useRef(null);
   const canvasRef = useRef(null);
 
@@ -43,6 +45,27 @@ export default function TimelineTab({
     });
   }, [allRows, problemOnly, searchQuery]);
 
+  // Fit all 48 hours into available viewport width so there is zero sideways scrolling
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const labelW = window.innerWidth <= 640 ? 164 : LABEL_COL_W;
+      const avail = Math.max(360, el.clientWidth - labelW - 2);
+      setCanvasW(avail);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [filteredRows.length]);
+
+  const slotW = canvasW / TOTAL_SLOTS;
+
   function findRowProblem(row) {
     const sus = attentionItems.find(
       (item) => item.kind === "sleeping" && item.cell_id === row.cell_id
@@ -61,8 +84,8 @@ export default function TimelineTab({
     const canvas = axisRef.current;
     if (!canvas || filteredRows.length === 0) return;
 
-    const width = TOTAL_SLOTS * SLOT_W;
-    const height = 36;
+    const width = canvasW;
+    const height = 40;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -77,11 +100,13 @@ export default function TimelineTab({
     const strongColor = cssVar("--tl-divider");
     const gridColor = cssVar("--border");
 
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = '13px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textBaseline = "middle";
 
-    for (let s = 0; s <= TOTAL_SLOTS; s += 72) {
-      const x = Math.min(width - 1, s * SLOT_W);
+    // Use 12-hour label steps when narrower (e.g. 125% zoom) so 13px labels never collide
+    const step = width >= 920 ? 72 : 144;
+    for (let s = 0; s <= TOTAL_SLOTS; s += step) {
+      const x = Math.min(width - 1, Math.round(s * slotW));
       ctx.strokeStyle = s === DAY2_SLOT ? strongColor : gridColor;
       ctx.lineWidth = s === DAY2_SLOT ? 2 : 1;
       ctx.beginPath();
@@ -92,16 +117,16 @@ export default function TimelineTab({
       if (s < TOTAL_SLOTS) {
         const label = formatSlotShort(s, tz);
         ctx.fillStyle = s === DAY2_SLOT ? strongColor : textColor;
-        ctx.fillText(s === DAY2_SLOT ? `Day 2 · ${label}` : label, x + 5, height / 2);
+        ctx.fillText(s === DAY2_SLOT ? `Day 2 · ${label}` : label, x + 6, height / 2);
       }
     }
-  }, [filteredRows.length, theme, tz]);
+  }, [filteredRows.length, canvasW, slotW, theme, tz]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || filteredRows.length === 0) return;
 
-    const width = TOTAL_SLOTS * SLOT_W;
+    const width = canvasW;
     const height = filteredRows.length * ROW_H;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
@@ -137,8 +162,10 @@ export default function TimelineTab({
       for (let s = 1; s <= TOTAL_SLOTS; s++) {
         const st = s < TOTAL_SLOTS ? states[s] : -1;
         if (st !== runState) {
+          const x0 = Math.floor(runStart * slotW);
+          const x1 = Math.ceil(s * slotW);
           ctx.fillStyle = palette[runState] || palette[0];
-          ctx.fillRect(runStart * SLOT_W, y + 1, (s - runStart) * SLOT_W, ROW_H - 2);
+          ctx.fillRect(x0, y + 1, Math.max(1, x1 - x0), ROW_H - 2);
           runStart = s;
           runState = st;
         }
@@ -146,8 +173,8 @@ export default function TimelineTab({
 
       if (row.maint && row.maint.length) {
         for (const [mStart, mEnd] of row.maint) {
-          const mx = mStart * SLOT_W;
-          const mw = Math.max(2, (mEnd - mStart) * SLOT_W);
+          const mx = Math.floor(mStart * slotW);
+          const mw = Math.max(2, Math.ceil(mEnd * slotW) - mx);
           ctx.fillStyle = maintFill;
           ctx.fillRect(mx, y, mw, ROW_H);
           ctx.strokeStyle = maintBorder;
@@ -168,7 +195,7 @@ export default function TimelineTab({
     }
 
     for (let s = 72; s < TOTAL_SLOTS; s += 72) {
-      const x = s * SLOT_W + 0.5;
+      const x = Math.round(s * slotW) + 0.5;
       if (s === DAY2_SLOT) {
         ctx.save();
         ctx.strokeStyle = dividerColor;
@@ -188,22 +215,22 @@ export default function TimelineTab({
         ctx.stroke();
       }
     }
-  }, [filteredRows, theme]);
+  }, [filteredRows, canvasW, slotW, theme]);
 
   function handleCanvasMouseMove(e) {
     if (!filteredRows.length || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const slotIdx = Math.max(0, Math.min(TOTAL_SLOTS - 1, Math.floor(x / SLOT_W)));
+    const slotIdx = Math.max(0, Math.min(TOTAL_SLOTS - 1, Math.floor(x / slotW)));
     const rowIdx = Math.max(0, Math.min(filteredRows.length - 1, Math.floor(y / ROW_H)));
     const row = filteredRows[rowIdx];
     const st = row.states[slotIdx];
     const maintMatch = (row.maint || []).find(([a, b]) => slotIdx >= a && slotIdx < b);
 
     setHoverInfo({
-      x: Math.max(8, Math.min(window.innerWidth - 300, e.clientX + 14)),
-      y: Math.max(8, Math.min(window.innerHeight - 130, e.clientY + 14)),
+      x: Math.max(8, Math.min(window.innerWidth - 320, e.clientX + 14)),
+      y: Math.max(8, Math.min(window.innerHeight - 135, e.clientY + 14)),
       row,
       dayLabel: slotIdx >= DAY2_SLOT ? "Day 2" : "Day 1",
       timeText: formatSlotTime(slotIdx, tz),
@@ -289,13 +316,14 @@ export default function TimelineTab({
         </div>
       ) : (
         <div
+          ref={viewportRef}
           className="timeline-viewport"
           tabIndex={0}
           aria-label="Cell availability timeline"
         >
           <div className="timeline-sticky-top">
             <div className="timeline-corner">Cell / Site</div>
-            <canvas ref={axisRef} className="timeline-axis" height={36} />
+            <canvas ref={axisRef} className="timeline-axis" height={40} />
           </div>
           <div className="timeline-body">
             <div className="timeline-labels" role="list">

@@ -110,7 +110,7 @@ export default function DetailDrawer({
     const d1 = cellData.day1_traffic_mb;
     const d2 = cellData.day2_traffic_mb;
     const width = 680;
-    const height = 275;
+    const height = 290;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -119,7 +119,7 @@ export default function DetailDrawer({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const pad = { top: 24, right: 16, bottom: 32, left: 56 };
+    const pad = { top: 28, right: 20, bottom: 38, left: 74 };
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
@@ -135,7 +135,7 @@ export default function DetailDrawer({
 
     const gridColor = cssVar("--border");
     const textColor = cssVar("--text-muted");
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = '13px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (let t = 0; t <= 4; t++) {
@@ -148,12 +148,12 @@ export default function DetailDrawer({
       ctx.lineTo(pad.left + plotW, y);
       ctx.stroke();
       ctx.fillStyle = textColor;
-      ctx.fillText(`${Math.round(val)} MB`, pad.left - 6, y);
+      ctx.fillText(`${Math.round(val)} MB`, pad.left - 8, y);
     }
 
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (let s = 0; s < DAY2_SLOT; s += 48) {
+    for (let s = 0; s < DAY2_SLOT; s += 72) {
       const x = xFor(s);
       const lbl = slotTimeOfDay(s, tz);
       ctx.strokeStyle = gridColor;
@@ -162,7 +162,7 @@ export default function DetailDrawer({
       ctx.lineTo(x, pad.top + plotH);
       ctx.stroke();
       ctx.fillStyle = textColor;
-      ctx.fillText(lbl, x, pad.top + plotH + 8);
+      ctx.fillText(lbl, x + (s === 0 ? 18 : 0), pad.top + plotH + 10);
     }
 
     const shaded = getShadedRanges(activeProblem);
@@ -195,16 +195,16 @@ export default function DetailDrawer({
       ctx.stroke();
 
       const tag = `${rng.dayLabel} · ${kindWord}`;
-      ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-      const textW = ctx.measureText(tag).width + 10;
+      ctx.font = 'bold 13px "IBM Plex Mono", ui-monospace, monospace';
+      const textW = ctx.measureText(tag).width + 12;
       const midX = (sx0 + sx1) / 2;
       const boxX = Math.max(pad.left + 2, Math.min(pad.left + plotW - textW - 2, midX - textW / 2));
       ctx.fillStyle = shadeBorder;
-      ctx.fillRect(boxX, 4, textW, 16);
+      ctx.fillRect(boxX, 3, textW, 20);
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(tag, boxX + textW / 2, 12);
+      ctx.fillText(tag, boxX + textW / 2, 13);
     }
 
     const drawSeries = (arr, color, dashed, lineWidth) => {
@@ -355,7 +355,7 @@ export default function DetailDrawer({
           )}
 
           {activeProblem && (
-            <div className="problem-box">
+              <div className="problem-box">
               <strong>
                 {activeProblem.kind === "sleeping"
                   ? "◆ Sleeping Suspect"
@@ -364,7 +364,7 @@ export default function DetailDrawer({
                   : "▲ Unplanned Outage"}{" "}
                 · {formatDuration(activeProblem.duration_min)}
               </strong>
-              <div className="mono" style={{ fontSize: "0.76rem", marginBottom: "4px" }}>
+              <div className="mono" style={{ fontSize: "14px", marginBottom: "4px" }}>
                 {pickTzTime(activeProblem.start_utc, activeProblem.start_ist, tz)} →{" "}
                 {pickTzTime(activeProblem.end_utc, activeProblem.end_ist, tz)}
               </div>
@@ -410,7 +410,7 @@ export default function DetailDrawer({
                     ref={chartRef}
                     className="detail-chart"
                     width={680}
-                    height={275}
+                    height={290}
                     onMouseMove={handleChartMouseMove}
                     onMouseLeave={() => setChartHover(null)}
                   />

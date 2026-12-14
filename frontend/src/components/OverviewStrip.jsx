@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { formatDuration, humanizeReason, pickTzTime } from "../utils/time";
+import { formatDuration, pickTzTime } from "../utils/time";
 
 export default function OverviewStrip({
   overview,
@@ -44,6 +44,9 @@ export default function OverviewStrip({
             topThree.map((item) => {
               const isSleep = item.kind === "sleeping";
               const startText = pickTzTime(item.start_utc, item.start_ist, tz);
+              const shortReason = isSleep
+                ? `No traffic; normally ${Math.round(item.day1_median_mb)} MB per 5 min`
+                : `${item.cell_count} sector${item.cell_count > 1 ? "s" : ""} down`;
               return (
                 <button
                   key={item.id}
@@ -62,7 +65,7 @@ export default function OverviewStrip({
                   <span className="cf-cells">{item.cells.join(", ")}</span>
                   <span className="cf-time">{startText}</span>
                   <span className="cf-dur">{formatDuration(item.duration_min)}</span>
-                  <span className="cf-reason">{humanizeReason(item.reason)}</span>
+                  <span className="cf-reason">{shortReason}</span>
                 </button>
               );
             })

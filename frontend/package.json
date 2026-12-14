@@ -8,6 +8,8 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
